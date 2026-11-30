@@ -1,0 +1,22 @@
+# Upstream reference clone (do not commit third-party repo)
+cc-switch/
+
+# Local runtime data & SQLite databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & local configs
+.env
+.env.*
+config.json
+state.json
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,9 @@
+{
+  "server": "http://your-server-ip:8787",
+  "token": "change-me-to-a-strong-secret",
+  "member": "你的名字",
+  "machine": "",
+  "account": "family-group-1",
+  "source": "auto",
+  "apps": "agy"
+}

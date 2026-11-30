@@ -1,0 +1,15 @@
+services:
+  tracetogether:
+    build: .
+    container_name: tracetogether-server
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - TRACETOGETHER_DB=/data/tracetogether.db
+      - TRACETOGETHER_INGEST_TOKEN=${TRACETOGETHER_INGEST_TOKEN:?Please set TRACETOGETHER_INGEST_TOKEN}
+      # 可选：公网暴露面板时强烈建议设置管理员口令
+      - TRACETOGETHER_ADMIN_TOKEN=${TRACETOGETHER_ADMIN_TOKEN:-}
+    volumes:
+      - ./data:/data

@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""TraceTogether Collector Agent — syncs local CC Switch DB & Antigravity usage to server.
+
+Zero third-party dependencies (Python 3.9+ stdlib only).
+Works on macOS, Linux, and Windows.
+Strictly read-only local files; never calls Google servers/services or reads credential files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+import platform
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence
+
+from ccsw_reader import (
+    DailyRollupRecord,
+    UsageLogRecord,
+    collect_agy_native_incremental,
+    default_cc_switch_db_path,
+    read_cc_switch_db,
+)
+
+AGENT_VERSION = "0.2.0"
+DEFAULT_CONFIG_PATH = Path.home() / ".tracetogether" / "config.json"
+DEFAULT_STATE_PATH = Path.home() / ".tracetogether" / "state.json"
+SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._:@-]+")
+
+
+def load_json_file(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def single_instance_lock(state_path: Path) -> Iterator[bool]:
+    """Prevent overlapping cron/launchd collector instances from racing state.json."""
+    lock_path = state_path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = None
+    try:
+        import fcntl  # Unix only
+
+        fh = lock_path.open("w", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            fh = None
+            yield False
+            return
+        fh.write(str(os.getpid()))
+        fh.flush()
+        yield True
+    except ImportError:
+        # Windows fallback: proceed without fcntl
+        yield True
+    finally:
+        if fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            fh.close()
+
+
+def sanitize_machine_id(raw: str) -> str:
+    cleaned = SAFE_ID_RE.sub("-", raw.strip().lower()).strip("-")
+    return cleaned[:120] or f"machine-{uuid.uuid4().hex[:8]}"
+
+
+def resolve_stable_machine_id(explicit: str, state: Dict[str, Any]) -> str:
+    """Guarantee a stable machine_id across macOS DHCP/Wi-Fi hostname changes.
+
+    Changing machine_id would cause the server to treat the same host as a new device
+    and duplicate historical logs. Once generated, the ID is pinned in state.json.
+    """
+    if explicit.strip():
+        return sanitize_machine_id(explicit)
+    saved = str(state.get("machine_id", "")).strip()
+    if saved:
+        return sanitize_machine_id(saved)
+    host = socket.gethostname().split(".")[0].strip() or "host"
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or "user"
+    suffix = uuid.uuid4().hex[:6]
+    return sanitize_machine_id(f"{host}-{user}-{suffix}")
+
+
+def deterministic_hash(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def post_sync_batch(
+    server_url: str,
+    token: str,
+    payload: Dict[str, Any],
+    timeout: int = 30,
+    max_retries: int = 3,
+) -> Dict[str, Any]:
+    url = server_url.rstrip("/") + "/api/ingest/sync"
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    compressed = gzip.compress(raw, compresslevel=6)
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(
+            url,
+            data=compressed,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                "X-Ingest-Token": token,
+                "User-Agent": f"TraceTogether-Collector/{AGENT_VERSION}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8")
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as e:
+            # Don't retry 4xx client/auth errors
+            if 400 <= e.code < 500:
+                raise
+            last_err = e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+
+        if attempt + 1 < max_retries:
+            time.sleep(1.5 * (2**attempt))
+
+    assert last_err is not None
+    raise last_err
+
+
+def run_sync_once(
+    server_url: str,
+    token: str,
+    member_name: str,
+    machine_id: str,
+    account_label: str,
+    source_mode: str,
+    apps: Optional[Sequence[str]],
+    db_path: Path,
+    state_path: Path,
+    batch_size: int = 1000,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    state = load_json_file(state_path)
+    effective_machine = resolve_stable_machine_id(machine_id, state)
+    since_ts = int(state.get("db_last_created_at", 0))
+    since_rowid = int(state.get("db_last_rowid", 0))
+    rollups_synced_hash = str(state.get("rollups_hash", ""))
+    native_cursors: Dict[str, str] = dict(state.get("native_cursors", {}))
+
+    logs_by_id: Dict[str, UsageLogRecord] = {}
+    rollups: List[DailyRollupRecord] = []
+    new_db_ts = since_ts
+    new_db_rowid = since_rowid
+    used_sources: List[str] = []
+
+    use_db = source_mode in ("auto", "db", "both")
+    use_native = source_mode in ("native", "both", "auto")
+
+    if use_db and db_path.is_file():
+        db_logs, db_rollups, new_db_ts, new_db_rowid = read_cc_switch_db(
+            db_path=db_path,
+            app_types=apps,
+            since_created_at=since_ts,
+            since_rowid=since_rowid,
+            include_rollups=True,
+        )
+        for rec in db_logs:
+            logs_by_id[rec.request_id] = rec
+        rollups = db_rollups
+        used_sources.append("cc-switch.db")
+
+    if use_native and (not apps or "agy" in apps):
+        native_logs, new_native_cursors = collect_agy_native_incremental(native_cursors)
+        for rec in native_logs:
+            if rec.request_id not in logs_by_id:
+                logs_by_id[rec.request_id] = rec
+        used_sources.append("agy_native")
+    else:
+        new_native_cursors = native_cursors
+
+    effective_account = account_label.strip() or "default"
+
+    all_logs = sorted(logs_by_id.values(), key=lambda r: (r.created_at, r.request_id))
+    rollups_payload = [r.to_dict() for r in rollups]
+    new_rollups_hash = deterministic_hash(rollups_payload)
+    send_rollups = rollups_payload if new_rollups_hash != rollups_synced_hash else []
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "machine_id": effective_machine,
+            "sources": used_sources,
+            "logs_ready": len(all_logs),
+            "rollups_ready": len(send_rollups),
+            "account_label": effective_account,
+        }
+
+    # Pin machine_id in state immediately before uploading
+    state["machine_id"] = effective_machine
+
+    total_accepted_logs = 0
+    total_accepted_rollups = 0
+    effective_batch = max(1, min(batch_size, 5000))
+    chunks: List[List[UsageLogRecord]] = [
+        all_logs[i : i + effective_batch] for i in range(0, len(all_logs), effective_batch)
+    ] or [[]]
+
+    for idx, chunk in enumerate(chunks):
+        payload = {
+            "member_name": member_name,
+            "machine_id": effective_machine,
+            "hostname": socket.gethostname(),
+            "os_platform": f"{platform.system()} {platform.release()}",
+            "account_label": effective_account,
+            "source_mode": "+".join(used_sources) or source_mode,
+            "agent_version": AGENT_VERSION,
+            "request_logs": [r.to_dict() for r in chunk],
+            "daily_rollups": send_rollups if idx == 0 else [],
+        }
+        res = post_sync_batch(server_url, token, payload)
+        total_accepted_logs += int(res.get("logs_upserted", 0))
+        total_accepted_rollups += int(res.get("rollups_upserted", 0))
+
+        # Incremental checkpointing: if a large initial upload drops mid-way,
+        # completed chunks don't get re-uploaded from scratch on next run.
+        if idx == 0 and send_rollups:
+            state["rollups_hash"] = new_rollups_hash
+        if chunk:
+            chunk_max_ts = max(r.created_at for r in chunk)
+            if chunk_max_ts > int(state.get("db_last_created_at", 0)):
+                state["db_last_created_at"] = chunk_max_ts
+        if len(chunks) > 1 and (idx + 1) % 5 == 0:
+            state["last_sync_at"] = int(time.time())
+            save_json_atomic(state_path, state)
+
+    state["db_last_created_at"] = max(new_db_ts, int(state.get("db_last_created_at", 0)))
+    state["db_last_rowid"] = new_db_rowid
+    state["rollups_hash"] = new_rollups_hash
+    state["native_cursors"] = new_native_cursors
+    state["last_sync_at"] = int(time.time())
+    save_json_atomic(state_path, state)
+
+    return {
+        "machine_id": effective_machine,
+        "sources": used_sources,
+        "logs_sent": len(all_logs),
+        "logs_upserted": total_accepted_logs,
+        "rollups_sent": len(send_rollups),
+        "rollups_upserted": total_accepted_rollups,
+        "account_label": effective_account,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="TraceTogether Collector — sync local CC Switch DB & Antigravity usage to server"
+    )
+    p.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="JSON config file path")
+    p.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH, help="Local sync cursor state file")
+    p.add_argument("--server", type=str, default="", help="Server base URL (e.g. http://1.2.3.4:8787)")
+    p.add_argument("--token", type=str, default="", help="Ingest auth token")
+    p.add_argument("--member", type=str, default="", help="Authorized member display name")
+    p.add_argument("--machine", type=str, default="", help="Unique stable machine ID (auto-persisted if omitted)")
+    p.add_argument("--account", type=str, default="", help="Family group / account label (optional)")
+    p.add_argument(
+        "--source",
+        choices=("auto", "db", "native", "both"),
+        default="",
+        help="auto (db + native gap-fill), db (cc-switch.db only), native (local transcripts only), both",
+    )
+    p.add_argument(
+        "--apps",
+        type=str,
+        default="",
+        help="Comma-separated app_types to sync (default: agy; use 'all' for all apps in cc-switch.db)",
+    )
+    p.add_argument("--db-path", type=Path, default=None, help="Override path to cc-switch.db")
+    p.add_argument("--batch-size", type=int, default=1000, help="Max logs per HTTP request (1-5000)")
+    p.add_argument("--interval", type=int, default=60, help="Polling interval in seconds (daemon mode)")
+    p.add_argument("--once", action="store_true", help="Run once and exit")
+    p.add_argument("--reset-cursor", action="store_true", help="Reset sync cursors (preserves machine_id)")
+    p.add_argument("--dry-run", action="store_true", help="Read local data without uploading")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_json_file(args.config)
+
+    server = args.server or os.environ.get("TRACETOGETHER_URL") or cfg.get("server", "")
+    token = args.token or os.environ.get("TRACETOGETHER_TOKEN") or cfg.get("token", "")
+    member = args.member or os.environ.get("TRACETOGETHER_MEMBER") or cfg.get("member", "")
+    machine = args.machine or os.environ.get("TRACETOGETHER_MACHINE") or cfg.get("machine", "")
+    account = args.account or os.environ.get("TRACETOGETHER_ACCOUNT") or cfg.get("account", "")
+    source = args.source or os.environ.get("TRACETOGETHER_SOURCE") or cfg.get("source", "auto")
+    apps_raw = args.apps or os.environ.get("TRACETOGETHER_APPS") or cfg.get("apps", "agy")
+    db_path = (
+        args.db_path
+        or (Path(cfg["db_path"]).expanduser() if cfg.get("db_path") else default_cc_switch_db_path())
+    )
+    state_path = args.state
+
+    if args.reset_cursor and state_path.is_file():
+        old_state = load_json_file(state_path)
+        preserved = {"machine_id": old_state["machine_id"]} if old_state.get("machine_id") else {}
+        save_json_atomic(state_path, preserved)
+        print(f"[collector] Reset sync cursors (preserved machine_id): {state_path}")
+
+    apps: Optional[List[str]]
+    if str(apps_raw).strip().lower() == "all":
+        apps = None
+    else:
+        apps = [a.strip() for a in str(apps_raw).split(",") if a.strip()] or ["agy"]
+
+    if not args.dry_run and not server:
+        print("Error: --server (or TRACETOGETHER_URL / config.json server) is required.", file=sys.stderr)
+        return 2
+    if not member:
+        member = os.environ.get("USER") or os.environ.get("USERNAME") or socket.gethostname()
+
+    print(
+        f"[collector] member={member} source={source} "
+        f"apps={apps or 'ALL'} db={db_path}"
+    )
+
+    while True:
+        with single_instance_lock(state_path) as acquired:
+            if not acquired:
+                print("[collector] Another sync instance is already running, skipping cycle.")
+                if args.once or args.dry_run:
+                    return 0
+                time.sleep(max(10, args.interval))
+                continue
+            try:
+                summary = run_sync_once(
+                    server_url=server,
+                    token=token,
+                    member_name=member,
+                    machine_id=machine,
+                    account_label=account,
+                    source_mode=source,
+                    apps=apps,
+                    db_path=db_path,
+                    state_path=state_path,
+                    batch_size=args.batch_size,
+                    dry_run=args.dry_run,
+                )
+                print(f"[collector] OK: {json.dumps(summary, ensure_ascii=False)}")
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="ignore")[:300]
+                print(f"[collector] HTTP {e.code}: {body}", file=sys.stderr)
+                if args.once:
+                    return 1
+            except Exception as e:
+                print(f"[collector] ERROR: {e}", file=sys.stderr)
+                if args.once:
+                    return 1
+
+        if args.once or args.dry_run:
+            return 0
+        time.sleep(max(10, args.interval))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
