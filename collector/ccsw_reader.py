@@ -127,6 +127,18 @@ def default_cc_switch_db_path(home: Optional[Path] = None) -> Path:
     return default_cc_switch_dir(home) / "cc-switch.db"
 
 
+def get_sqlite_file_sig(db_path: Path) -> str:
+    """Return a cheap stat-only signature of db + wal without opening SQLite."""
+    parts: List[str] = []
+    for p in (db_path, Path(str(db_path) + "-wal")):
+        try:
+            st = p.stat()
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append("0:0")
+    return "|".join(parts)
+
+
 def _open_sqlite_readonly(path: Path, busy_timeout_ms: int = 3000) -> sqlite3.Connection:
     # Path.as_uri() produces valid RFC 8089 `file:///C:/Users/...` on Windows
     # and `file:///Users/...` on macOS/Linux so read-only WAL opens work everywhere.
@@ -266,25 +278,14 @@ def read_cc_switch_db(
             request_model_expr = "l.request_model" if "request_model" in cols else "NULL"
             pricing_model_expr = "COALESCE(l.pricing_model, '')" if "pricing_model" in cols else "''"
 
-            cur_max_rowid_row = conn.execute(
-                "SELECT COALESCE(MAX(rowid), 0) FROM proxy_request_logs"
+            cur_meta_row = conn.execute(
+                "SELECT COALESCE(MAX(rowid), 0), COALESCE(MAX(created_at), 0) FROM proxy_request_logs"
             ).fetchone()
-            cur_max_rowid = int(cur_max_rowid_row[0] or 0) if cur_max_rowid_row else 0
+            cur_max_rowid = int(cur_meta_row[0] or 0) if cur_meta_row else 0
+            cur_max_ts = int(cur_meta_row[1] or 0) if cur_meta_row else 0
             effective_since_rowid = since_rowid if cur_max_rowid >= since_rowid else 0
 
-            # 1) Hot detail rows (>= cutoff_ts)
-            where_clauses = ["(l.rowid > ? OR l.created_at >= ?)"]
-            params: List[Any] = [effective_since_rowid, max(0, since_created_at - lookback_seconds)]
-            if cutoff_ts > 0:
-                where_clauses.append("l.created_at >= ?")
-                params.append(cutoff_ts)
-            if app_types:
-                placeholders = ", ".join("?" for _ in app_types)
-                where_clauses.append(f"l.app_type IN ({placeholders})")
-                params.extend(app_types)
-
-            limit_clause = f" LIMIT {int(limit)}" if limit else ""
-            sql = f"""
+            select_cols = f"""
                 SELECT
                     l.rowid AS _rowid,
                     l.request_id,
@@ -304,41 +305,96 @@ def read_cc_switch_db(
                     l.created_at,
                     {data_source_expr} AS data_source
                 FROM proxy_request_logs l
-                WHERE {' AND '.join(where_clauses)}
-                ORDER BY l.created_at ASC, l.rowid ASC
-                {limit_clause}
             """
-            for row in conn.execute(sql, params):
-                ts = int(row["created_at"] or 0)
-                rid = int(row["_rowid"] or 0)
-                if ts > max_ts:
-                    max_ts = ts
-                if rid > max_rowid:
-                    max_rowid = rid
-                logs.append(
-                    UsageLogRecord(
-                        request_id=str(row["request_id"]),
-                        app_type=str(row["app_type"]),
-                        provider_id=str(row["provider_id"] or ""),
-                        model=str(row["model"] or "unknown"),
-                        request_model=row["request_model"],
-                        input_tokens=max(0, int(row["input_tokens"] or 0)),
-                        output_tokens=max(0, int(row["output_tokens"] or 0)),
-                        cache_read_tokens=max(0, int(row["cache_read_tokens"] or 0)),
-                        cache_creation_tokens=max(0, int(row["cache_creation_tokens"] or 0)),
-                        total_cost_usd=_safe_float(row["total_cost_usd"]),
-                        latency_ms=max(0, int(row["latency_ms"] or 0)),
-                        first_token_ms=(
-                            int(row["first_token_ms"])
-                            if row["first_token_ms"] is not None
-                            else None
-                        ),
-                        status_code=int(row["status_code"] or 200),
-                        session_id=row["session_id"],
-                        created_at=ts,
-                        data_source=str(row["data_source"] or "proxy"),
+            limit_clause = f" LIMIT {int(limit)}" if limit else ""
+            seen_req_ids = set()
+
+            def _consume_query(q_sql: str, q_params: Sequence[Any]) -> None:
+                nonlocal max_ts, max_rowid
+                for row in conn.execute(q_sql, q_params):
+                    req_id = str(row["request_id"])
+                    ts = int(row["created_at"] or 0)
+                    rid = int(row["_rowid"] or 0)
+                    if ts > max_ts:
+                        max_ts = ts
+                    if rid > max_rowid:
+                        max_rowid = rid
+                    if req_id in seen_req_ids:
+                        continue
+                    seen_req_ids.add(req_id)
+                    logs.append(
+                        UsageLogRecord(
+                            request_id=req_id,
+                            app_type=str(row["app_type"]),
+                            provider_id=str(row["provider_id"] or ""),
+                            model=str(row["model"] or "unknown"),
+                            request_model=row["request_model"],
+                            input_tokens=max(0, int(row["input_tokens"] or 0)),
+                            output_tokens=max(0, int(row["output_tokens"] or 0)),
+                            cache_read_tokens=max(0, int(row["cache_read_tokens"] or 0)),
+                            cache_creation_tokens=max(0, int(row["cache_creation_tokens"] or 0)),
+                            total_cost_usd=_safe_float(row["total_cost_usd"]),
+                            latency_ms=max(0, int(row["latency_ms"] or 0)),
+                            first_token_ms=(
+                                int(row["first_token_ms"])
+                                if row["first_token_ms"] is not None
+                                else None
+                            ),
+                            status_code=int(row["status_code"] or 200),
+                            session_id=row["session_id"],
+                            created_at=ts,
+                            data_source=str(row["data_source"] or "proxy"),
+                        )
                     )
+
+            # 1) Hot detail rows (>= cutoff_ts) without index-defeating OR:
+            if effective_since_rowid > 0 and since_created_at > 0 and not limit:
+                # 1a) O(delta) INTEGER PRIMARY KEY seek for newly inserted rows (unary + prevents secondary index hijack)
+                if cur_max_rowid > effective_since_rowid:
+                    pk_where = ["l.rowid > ?"]
+                    pk_params: List[Any] = [effective_since_rowid]
+                    if cutoff_ts > 0:
+                        pk_where.append("+l.created_at >= ?")
+                        pk_params.append(cutoff_ts)
+                    if app_types:
+                        placeholders = ", ".join("?" for _ in app_types)
+                        pk_where.append(f"+l.app_type IN ({placeholders})")
+                        pk_params.extend(app_types)
+                    _consume_query(
+                        f"{select_cols} WHERE {' AND '.join(pk_where)} ORDER BY l.rowid ASC",
+                        pk_params,
+                    )
+
+                # 1b) Narrow idx_request_logs_app_created_at seek ONLY for the tiny lookback tail (e.g. last 180s)
+                lb_floor = max(cutoff_ts, since_created_at - lookback_seconds)
+                if cur_max_ts >= lb_floor and lookback_seconds > 0:
+                    lb_where = ["l.created_at >= ?"]
+                    lb_params: List[Any] = [lb_floor]
+                    if app_types:
+                        placeholders = ", ".join("?" for _ in app_types)
+                        lb_where.insert(0, f"l.app_type IN ({placeholders})")
+                        lb_params = list(app_types) + lb_params
+                    _consume_query(
+                        f"{select_cols} WHERE {' AND '.join(lb_where)} ORDER BY l.created_at ASC",
+                        lb_params,
+                    )
+            else:
+                # Initial sync (since_rowid == 0): single range scan over last `detail_days` via idx_request_logs_app_created_at
+                init_where: List[str] = []
+                init_params: List[Any] = []
+                if app_types:
+                    placeholders = ", ".join("?" for _ in app_types)
+                    init_where.append(f"l.app_type IN ({placeholders})")
+                    init_params.extend(app_types)
+                if cutoff_ts > 0:
+                    init_where.append("l.created_at >= ?")
+                    init_params.append(cutoff_ts)
+                where_sql = f"WHERE {' AND '.join(init_where)}" if init_where else ""
+                _consume_query(
+                    f"{select_cols} {where_sql} ORDER BY l.created_at ASC, l.rowid ASC{limit_clause}",
+                    init_params,
                 )
+            logs.sort(key=lambda r: (r.created_at, r.request_id))
 
             # 2) Cold detail rows (< cutoff_ts) -> folded directly into daily_rollups
             if include_rollups and cutoff_ts > 0:
@@ -714,7 +770,11 @@ def discover_agy_transcripts(home: Optional[Path] = None) -> List[Tuple[str, Pat
             sid = entry.name
             if not VALID_SESSION_ID_RE.match(sid) or sid in seen_ids:
                 continue
-            transcript = entry / ".system_generated" / "logs" / "transcript_full.jsonl"
+            logs_dir = entry / ".system_generated" / "logs"
+            # Prefer compact transcript.jsonl (identical token/model fields, ~2x-10x smaller I/O than transcript_full.jsonl)
+            transcript = logs_dir / "transcript.jsonl"
+            if not transcript.is_file():
+                transcript = logs_dir / "transcript_full.jsonl"
             if transcript.is_file():
                 seen_ids.add(sid)
                 found.append((sid, transcript))
@@ -772,13 +832,36 @@ def _read_native_generations(
     return result
 
 
-def parse_agy_transcript(session_id: str, transcript_path: Path) -> List[UsageLogRecord]:
-    """Parse one Antigravity `transcript_full.jsonl` + companion native DB."""
+def _parse_agy_transcript_range(
+    session_id: str,
+    transcript_path: Path,
+    start_offset: int = 0,
+    initial_model: Optional[str] = None,
+    min_step_exclusive: int = -1,
+) -> Tuple[List[UsageLogRecord], int, Optional[str], int]:
+    """Parse Antigravity transcript (either full or tail slice) with minimal disk I/O.
+
+    When `start_offset > 0`, seeks near the previous EOF (with a 64 KB overlap window to
+    catch in-place RUNNING->DONE status transitions at the tail) and queries the companion
+    `conversations/<id>.db` ONLY for newly completed step indices (`> min_step_exclusive`).
+    """
     steps_map: Dict[int, Dict[str, Any]] = {}
+    seek_pos = max(0, start_offset - 65536) if start_offset > 0 else 0
+    end_offset = 0
     try:
-        with transcript_path.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
+        with transcript_path.open("rb") as fb:
+            fb.seek(0, os.SEEK_END)
+            end_offset = fb.tell()
+            if end_offset < start_offset:
+                # File was truncated or rewritten (e.g. compact): fall back to full read
+                seek_pos = 0
+                min_step_exclusive = -1
+            fb.seek(seek_pos)
+            if seek_pos > 0:
+                # Discard partial line if we landed mid-UTF8/JSON line
+                fb.readline()
+            for raw_line in fb:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
                 try:
@@ -789,10 +872,10 @@ def parse_agy_transcript(session_id: str, transcript_path: Path) -> List[UsageLo
                 if isinstance(idx, int):
                     steps_map[idx] = obj
     except OSError:
-        return []
+        return [], 0, initial_model, min_step_exclusive
 
     ordered_indices = sorted(steps_map.keys())
-    current_model: Optional[str] = None
+    current_model: Optional[str] = initial_model
     model_by_step: Dict[int, str] = {}
     for idx in ordered_indices:
         row = steps_map[idx]
@@ -807,10 +890,14 @@ def parse_agy_transcript(session_id: str, transcript_path: Path) -> List[UsageLo
             model_by_step.setdefault(idx, current_model)
 
     done_steps: List[int] = []
+    max_done_step = min_step_exclusive
     for idx in ordered_indices:
         row = steps_map[idx]
         if row.get("type") == "PLANNER_RESPONSE" and row.get("status") == "DONE":
-            done_steps.append(idx)
+            if idx > max_done_step:
+                max_done_step = idx
+            if idx > min_step_exclusive:
+                done_steps.append(idx)
 
     native_info: Dict[int, Tuple[Optional[str], Optional[Tuple[int, int]]]] = {}
     native_db = _native_conversation_db(transcript_path)
@@ -873,35 +960,76 @@ def parse_agy_transcript(session_id: str, transcript_path: Path) -> List[UsageLo
                 data_source="agy_native",
             )
         )
-    return records
+    return records, end_offset, current_model, max_done_step
+
+
+def parse_agy_transcript(session_id: str, transcript_path: Path) -> List[UsageLogRecord]:
+    """Parse one Antigravity transcript + companion native DB from byte 0."""
+    recs, _, _, _ = _parse_agy_transcript_range(session_id, transcript_path)
+    return recs
 
 
 def collect_agy_native_incremental(
-    file_cursors: Dict[str, str],
+    file_cursors: Dict[str, Any],
     home: Optional[Path] = None,
-) -> Tuple[List[UsageLogRecord], Dict[str, str]]:
-    """Incrementally scan all Antigravity transcripts using mtime+size+native-db fingerprints."""
-    updated_cursors = dict(file_cursors)
+    min_mtime_ts: int = 0,
+) -> Tuple[List[UsageLogRecord], Dict[str, Any]]:
+    """Incrementally scan Antigravity transcripts with zero redundant disk reads:
+
+    1. Fingerprints ONLY `transcript.jsonl` `(mtime_ns, size)` — NEVER `conversations/<id>.db-wal`
+       (Antigravity touches `.db-wal` on all 600+ historical DBs at startup, which caused
+       CC Switch's multi-GB disk read storm).
+    2. Skips cold transcripts older than `min_mtime_ts` at `stat()` without opening any file
+       when `cc-switch.db` already covers historical sessions.
+    3. Uses byte-offset tail seeking (`offset - 64KB`) on active growing sessions so a 30MB
+       transcript only reads ~64KB + 1-2 SQLite point lookups per poll instead of 30MB + 500 queries.
+    """
+    updated_cursors: Dict[str, Any] = dict(file_cursors)
     all_records: List[UsageLogRecord] = []
     for session_id, transcript in discover_agy_transcripts(home):
         try:
             st = transcript.stat()
         except OSError:
             continue
-        sig_parts = [f"{st.st_mtime_ns}:{st.st_size}"]
-        native_db = _native_conversation_db(transcript)
-        if native_db:
-            for p in (native_db, Path(str(native_db) + "-wal")):
-                try:
-                    nst = p.stat()
-                    sig_parts.append(f"{nst.st_mtime_ns}:{nst.st_size}")
-                except OSError:
-                    sig_parts.append("0:0")
-        sig = "|".join(sig_parts)
-        key = str(transcript)
-        if updated_cursors.get(key) == sig:
+
+        sig = f"{st.st_mtime_ns}:{st.st_size}"
+        prev = updated_cursors.get(session_id) or updated_cursors.get(str(transcript))
+
+        if isinstance(prev, dict) and prev.get("sig") == sig:
+            updated_cursors[session_id] = prev
             continue
-        recs = parse_agy_transcript(session_id, transcript)
+        if isinstance(prev, str) and prev.startswith(sig):
+            updated_cursors[session_id] = {"sig": sig, "offset": st.st_size, "model": None, "max_step": -1}
+            continue
+
+        # Cold session never seen before, older than min_mtime_ts (already covered by cc-switch.db):
+        # record its stat signature without reading the file or opening its 40MB conversation DB!
+        if prev is None and min_mtime_ts > 0 and int(st.st_mtime) < min_mtime_ts:
+            updated_cursors[session_id] = {
+                "sig": sig,
+                "offset": st.st_size,
+                "model": None,
+                "max_step": -1,
+            }
+            continue
+
+        prev_offset = int(prev.get("offset", 0)) if isinstance(prev, dict) else 0
+        prev_model = prev.get("model") if isinstance(prev, dict) else None
+        prev_max_step = int(prev.get("max_step", -1)) if isinstance(prev, dict) else -1
+
+        recs, end_off, cur_model, max_step = _parse_agy_transcript_range(
+            session_id=session_id,
+            transcript_path=transcript,
+            start_offset=prev_offset,
+            initial_model=prev_model,
+            min_step_exclusive=prev_max_step,
+        )
         all_records.extend(recs)
-        updated_cursors[key] = sig
+        updated_cursors.pop(str(transcript), None)
+        updated_cursors[session_id] = {
+            "sig": sig,
+            "offset": end_off,
+            "model": cur_model,
+            "max_step": max_step,
+        }
     return all_records, updated_cursors

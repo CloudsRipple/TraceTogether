@@ -33,6 +33,7 @@ from ccsw_reader import (
     compute_local_midnight_cutoff,
     default_cc_switch_db_path,
     get_real_home_dir,
+    get_sqlite_file_sig,
     read_cc_switch_db,
 )
 
@@ -197,13 +198,20 @@ def run_sync_once(
     since_ts = int(state.get("db_last_created_at", 0))
     since_rowid = int(state.get("db_last_rowid", 0))
     rollups_synced_hash = str(state.get("rollups_hash", ""))
-    native_cursors: Dict[str, str] = dict(state.get("native_cursors", {}))
+    prev_rollup_cutoff = int(state.get("rollup_cutoff_ts", -1))
+    prev_db_sig = str(state.get("db_file_sig", ""))
+    native_cursors: Dict[str, Any] = dict(state.get("native_cursors", {}))
     cutoff_ts = compute_local_midnight_cutoff(detail_days)
+
+    # Cold history (< cutoff_ts) is immutable within the same local calendar day!
+    # Re-scanning 70k+ cold rows every 2 minutes wastes ~50 GB/day of SSD reads.
+    need_cold_rollups = (not rollups_synced_hash) or (prev_rollup_cutoff != cutoff_ts)
 
     logs_by_id: Dict[str, UsageLogRecord] = {}
     rollups: List[DailyRollupRecord] = []
     new_db_ts = since_ts
     new_db_rowid = since_rowid
+    cur_db_sig = prev_db_sig
     used_sources: List[str] = []
 
     use_db = source_mode in ("auto", "db", "both")
@@ -211,22 +219,32 @@ def run_sync_once(
     db_loaded = False
 
     if use_db and db_path.is_file():
-        db_logs, db_rollups, new_db_ts, new_db_rowid = read_cc_switch_db(
-            db_path=db_path,
-            app_types=apps,
-            since_created_at=since_ts,
-            since_rowid=since_rowid,
-            include_rollups=True,
-            detail_days=detail_days,
-        )
-        for rec in db_logs:
-            logs_by_id[rec.request_id] = rec
-        rollups = db_rollups
-        used_sources.append("cc-switch.db")
-        db_loaded = True
+        cur_db_sig = get_sqlite_file_sig(db_path)
+        if cur_db_sig == prev_db_sig and not need_cold_rollups and since_rowid > 0:
+            # Zero-open fast path: cc-switch.db + wal haven't changed by a single byte!
+            db_loaded = True
+            used_sources.append("cc-switch.db(cached)")
+        else:
+            db_logs, db_rollups, new_db_ts, new_db_rowid = read_cc_switch_db(
+                db_path=db_path,
+                app_types=apps,
+                since_created_at=since_ts,
+                since_rowid=since_rowid,
+                include_rollups=need_cold_rollups,
+                detail_days=detail_days,
+            )
+            for rec in db_logs:
+                logs_by_id[rec.request_id] = rec
+            rollups = db_rollups
+            used_sources.append("cc-switch.db")
+            db_loaded = True
 
     if use_native and (not apps or "agy" in apps):
-        native_logs, new_native_cursors = collect_agy_native_incremental(native_cursors)
+        # When cc-switch.db already covers cold history (< cutoff_ts), skip cold transcripts at stat()!
+        native_min_mtime = cutoff_ts if db_loaded and cutoff_ts > 0 else 0
+        native_logs, new_native_cursors = collect_agy_native_incremental(
+            native_cursors, min_mtime_ts=native_min_mtime
+        )
         cold_native_buckets: Dict[Any, DailyRollupRecord] = {}
         for rec in native_logs:
             if cutoff_ts > 0 and rec.created_at < cutoff_ts:
@@ -272,9 +290,13 @@ def run_sync_once(
     effective_account = account_label.strip() or "default"
 
     all_logs = sorted(logs_by_id.values(), key=lambda r: (r.created_at, r.request_id))
-    rollups_payload = [r.to_dict() for r in rollups]
-    new_rollups_hash = deterministic_hash(rollups_payload)
-    send_rollups = rollups_payload if new_rollups_hash != rollups_synced_hash else []
+    if need_cold_rollups:
+        rollups_payload = [r.to_dict() for r in rollups]
+        new_rollups_hash = deterministic_hash(rollups_payload)
+        send_rollups = rollups_payload if new_rollups_hash != rollups_synced_hash else []
+    else:
+        new_rollups_hash = rollups_synced_hash
+        send_rollups = []
 
     if dry_run:
         return {
@@ -285,6 +307,28 @@ def run_sync_once(
             "sources": used_sources,
             "logs_ready": len(all_logs),
             "rollups_ready": len(send_rollups),
+            "account_label": effective_account,
+        }
+
+    # Zero-I/O & zero-network fast exit when completely idle and heartbeat is still fresh (<5 min)
+    now_ts = int(time.time())
+    last_sync_at = int(state.get("last_sync_at", 0))
+    if (
+        not all_logs
+        and not send_rollups
+        and cur_db_sig == prev_db_sig
+        and new_native_cursors == native_cursors
+        and last_sync_at > 0
+        and (now_ts - last_sync_at) < 300
+    ):
+        return {
+            "machine_id": effective_machine,
+            "sources": used_sources,
+            "logs_sent": 0,
+            "logs_upserted": 0,
+            "rollups_sent": 0,
+            "rollups_upserted": 0,
+            "skipped_idle": True,
             "account_label": effective_account,
         }
 
@@ -329,7 +373,9 @@ def run_sync_once(
 
     state["db_last_created_at"] = max(new_db_ts, int(state.get("db_last_created_at", 0)))
     state["db_last_rowid"] = new_db_rowid
+    state["db_file_sig"] = cur_db_sig
     state["rollups_hash"] = new_rollups_hash
+    state["rollup_cutoff_ts"] = cutoff_ts
     state["native_cursors"] = new_native_cursors
     state["last_sync_at"] = int(time.time())
     save_json_atomic(state_path, state)
