@@ -6,10 +6,26 @@
  */
 
 import { CANONICAL_CATALOG, estimateCostUsd, resolveModelSpec } from "./model_catalog";
+import { INDEX_HTML_GZ_B64 } from "./ui_html";
+
+let cachedHtmlPromise: Promise<string> | null = null;
+function getIndexHtml(): Promise<string> {
+  if (!cachedHtmlPromise) {
+    cachedHtmlPromise = (async () => {
+      const bin = atob(INDEX_HTML_GZ_B64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const ds = new DecompressionStream("gzip");
+      const text = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();
+      return text;
+    })();
+  }
+  return cachedHtmlPromise;
+}
 
 export interface Env {
   DB: D1Database;
-  ASSETS: Fetcher;
+  ASSETS?: Fetcher;
   TRACETOGETHER_INGEST_TOKEN?: string;
   TRACETOGETHER_ADMIN_TOKEN?: string;
   TZ_OFFSET_MINUTES?: string;
@@ -1110,7 +1126,20 @@ export default {
     const method = request.method.toUpperCase();
 
     if (!pathname.startsWith("/api/")) {
-      return env.ASSETS.fetch(request);
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+      if (pathname === "/" || pathname === "/index.html") {
+        const html = await getIndexHtml();
+        return new Response(html, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-cache",
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
     }
 
     if (pathname === "/api/health" && method === "GET") {
