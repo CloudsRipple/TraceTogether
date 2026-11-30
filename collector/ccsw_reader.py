@@ -25,7 +25,7 @@ import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import quote
@@ -151,6 +151,29 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set:
     return {r["name"] for r in rows}
 
 
+def compute_local_midnight_cutoff(detail_days: int) -> int:
+    """Return unix timestamp of local midnight after (today - detail_days).
+
+    Matches CC Switch `usage_rollup.rs::compute_local_midnight_cutoff` so every
+    rolled-up day is a complete local day with zero overlap against detail rows.
+    If `detail_days <= 0`, returns 0 (keep all detail rows).
+    """
+    if detail_days <= 0:
+        return 0
+    now_local = datetime.now().astimezone()
+    cutoff_day = (now_local - timedelta(days=detail_days - 1)).date()
+    midnight = datetime(
+        cutoff_day.year,
+        cutoff_day.month,
+        cutoff_day.day,
+        0,
+        0,
+        0,
+        tzinfo=now_local.tzinfo,
+    )
+    return int(midnight.timestamp())
+
+
 def read_cc_switch_db(
     db_path: Path,
     app_types: Optional[Sequence[str]] = ("agy",),
@@ -158,20 +181,23 @@ def read_cc_switch_db(
     since_rowid: int = 0,
     lookback_seconds: int = 300,
     include_rollups: bool = True,
+    detail_days: int = 7,
     limit: Optional[int] = None,
 ) -> Tuple[List[UsageLogRecord], List[DailyRollupRecord], int, int]:
     """Read usage logs and daily rollups from ~/.cc-switch/cc-switch.db (read-only).
 
-    Tracks BOTH `since_rowid` AND `since_created_at - lookback_seconds`:
-    - `rowid > since_rowid` catches newly imported historical sessions even if their
-      `created_at` is days older than the latest timestamp.
-    - `created_at >= since_created_at - lookback_seconds` catches in-place UPDATEs
-      (e.g. rewritten model names or timings on recent sessions).
-    - Automatically handles SQLite VACUUM if `MAX(rowid) < since_rowid`.
+    Hot/Cold Tiered Strategy:
+    - Hot rows (`created_at >= local_midnight(today - detail_days)`): returned as
+      incremental per-request `UsageLogRecord`s using both `since_rowid` and
+      `since_created_at - lookback_seconds`.
+    - Cold rows (`created_at < cutoff`): aggregated directly in SQLite by local date
+      & model and merged with `usage_daily_rollups`, cutting 70k+ old detail rows down
+      to ~150 compact daily rollup rows with zero double-counting.
     """
     if not db_path.is_file():
         return [], [], since_created_at, since_rowid
 
+    cutoff_ts = compute_local_midnight_cutoff(detail_days)
     conn = _open_sqlite_readonly(db_path)
     try:
         tables = {
@@ -181,30 +207,61 @@ def read_cc_switch_db(
             ).fetchall()
         }
         logs: List[UsageLogRecord] = []
-        rollups: List[DailyRollupRecord] = []
+        rollup_map: Dict[Tuple[str, str, str, str, str, str], DailyRollupRecord] = {}
         max_ts = since_created_at
         max_rowid = since_rowid
+
+        def _merge_rollup(rec: DailyRollupRecord) -> None:
+            key = (
+                rec.date,
+                rec.app_type,
+                rec.provider_id,
+                rec.model,
+                rec.request_model,
+                rec.pricing_model,
+            )
+            cur = rollup_map.get(key)
+            if cur is None:
+                rollup_map[key] = rec
+            else:
+                total_req = cur.request_count + rec.request_count
+                weighted_lat = (
+                    (cur.avg_latency_ms * cur.request_count + rec.avg_latency_ms * rec.request_count)
+                    // total_req
+                    if total_req > 0
+                    else 0
+                )
+                cur.request_count = total_req
+                cur.success_count += rec.success_count
+                cur.input_tokens += rec.input_tokens
+                cur.output_tokens += rec.output_tokens
+                cur.cache_read_tokens += rec.cache_read_tokens
+                cur.cache_creation_tokens += rec.cache_creation_tokens
+                cur.total_cost_usd = round(cur.total_cost_usd + rec.total_cost_usd, 8)
+                cur.avg_latency_ms = weighted_lat
 
         if "proxy_request_logs" in tables:
             cols = _table_columns(conn, "proxy_request_logs")
             has_semantics = "input_token_semantics" in cols
-            fresh_expr = (
-                _fresh_input_sql("l") if has_semantics else "l.input_tokens"
-            )
+            fresh_expr = _fresh_input_sql("l") if has_semantics else "l.input_tokens"
             data_source_expr = (
                 "COALESCE(l.data_source, 'proxy')" if "data_source" in cols else "'proxy'"
             )
             request_model_expr = "l.request_model" if "request_model" in cols else "NULL"
+            pricing_model_expr = "COALESCE(l.pricing_model, '')" if "pricing_model" in cols else "''"
 
-            # Detect DB VACUUM / recreation where rowids shrank
             cur_max_rowid_row = conn.execute(
                 "SELECT COALESCE(MAX(rowid), 0) FROM proxy_request_logs"
             ).fetchone()
             cur_max_rowid = int(cur_max_rowid_row[0] or 0) if cur_max_rowid_row else 0
             effective_since_rowid = since_rowid if cur_max_rowid >= since_rowid else 0
 
+            # 1) Hot detail rows (>= cutoff_ts)
             where_clauses = ["(l.rowid > ? OR l.created_at >= ?)"]
             params: List[Any] = [effective_since_rowid, max(0, since_created_at - lookback_seconds)]
+            if cutoff_ts > 0:
+                where_clauses.append("l.created_at >= ?")
+                params.append(cutoff_ts)
             if app_types:
                 placeholders = ", ".join("?" for _ in app_types)
                 where_clauses.append(f"l.app_type IN ({placeholders})")
@@ -267,6 +324,56 @@ def read_cc_switch_db(
                     )
                 )
 
+            # 2) Cold detail rows (< cutoff_ts) -> folded directly into daily_rollups
+            if include_rollups and cutoff_ts > 0:
+                cold_where = ["l.created_at < ?"]
+                cold_params: List[Any] = [cutoff_ts]
+                if app_types:
+                    placeholders = ", ".join("?" for _ in app_types)
+                    cold_where.append(f"l.app_type IN ({placeholders})")
+                    cold_params.extend(app_types)
+                cold_sql = f"""
+                    SELECT
+                        date(l.created_at, 'unixepoch', 'localtime') AS d,
+                        l.app_type,
+                        COALESCE(l.provider_id, '') AS provider_id,
+                        COALESCE(l.model, 'unknown') AS model,
+                        COALESCE({request_model_expr}, '') AS request_model,
+                        {pricing_model_expr} AS pricing_model,
+                        COUNT(*) AS request_count,
+                        SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END) AS success_count,
+                        COALESCE(SUM({fresh_expr}), 0) AS input_tokens,
+                        COALESCE(SUM(l.output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(l.cache_read_tokens), 0) AS cache_read_tokens,
+                        COALESCE(SUM(l.cache_creation_tokens), 0) AS cache_creation_tokens,
+                        COALESCE(SUM(CAST(l.total_cost_usd AS REAL)), 0.0) AS total_cost_usd,
+                        CAST(COALESCE(AVG(l.latency_ms), 0) AS INTEGER) AS avg_latency_ms
+                    FROM proxy_request_logs l
+                    WHERE {' AND '.join(cold_where)}
+                    GROUP BY d, l.app_type, provider_id, model, request_model, pricing_model
+                """
+                for row in conn.execute(cold_sql, cold_params):
+                    if not row["d"]:
+                        continue
+                    _merge_rollup(
+                        DailyRollupRecord(
+                            date=str(row["d"]),
+                            app_type=str(row["app_type"]),
+                            provider_id=str(row["provider_id"] or ""),
+                            model=str(row["model"] or "unknown"),
+                            request_model=str(row["request_model"] or ""),
+                            pricing_model=str(row["pricing_model"] or ""),
+                            request_count=max(0, int(row["request_count"] or 0)),
+                            success_count=max(0, int(row["success_count"] or 0)),
+                            input_tokens=max(0, int(row["input_tokens"] or 0)),
+                            output_tokens=max(0, int(row["output_tokens"] or 0)),
+                            cache_read_tokens=max(0, int(row["cache_read_tokens"] or 0)),
+                            cache_creation_tokens=max(0, int(row["cache_creation_tokens"] or 0)),
+                            total_cost_usd=_safe_float(row["total_cost_usd"]),
+                            avg_latency_ms=max(0, int(row["avg_latency_ms"] or 0)),
+                        )
+                    )
+
         if include_rollups and "usage_daily_rollups" in tables:
             rcols = _table_columns(conn, "usage_daily_rollups")
             has_sem = "input_token_semantics" in rcols
@@ -301,7 +408,7 @@ def read_cc_switch_db(
                 ORDER BY r.date ASC
             """
             for row in conn.execute(rsql, r_params):
-                rollups.append(
+                _merge_rollup(
                     DailyRollupRecord(
                         date=str(row["date"]),
                         app_type=str(row["app_type"]),
@@ -320,6 +427,7 @@ def read_cc_switch_db(
                     )
                 )
 
+        rollups = sorted(rollup_map.values(), key=lambda r: (r.date, r.app_type, r.model))
         return logs, rollups, max_ts, max_rowid
     finally:
         conn.close()

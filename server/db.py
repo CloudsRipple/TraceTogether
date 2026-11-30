@@ -17,7 +17,7 @@ import statistics
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -822,6 +822,76 @@ class TraceDB:
             "logs_upserted": len(log_rows),
             "rollups_upserted": len(rollup_rows),
         }
+
+    def rollup_and_prune_old_logs(self, retain_days: int = 14) -> int:
+        """Archive detail rows strictly older than local midnight (today - retain_days)
+        into `daily_rollups`, then prune them so SQLite stays compact forever.
+        """
+        if retain_days <= 0:
+            return 0
+        now_local = datetime.now().astimezone()
+        cutoff_day = (now_local - timedelta(days=retain_days - 1)).date()
+        cutoff_ts = int(
+            datetime(cutoff_day.year, cutoff_day.month, cutoff_day.day, tzinfo=now_local.tzinfo).timestamp()
+        )
+        now = int(time.time())
+        with self.connect(write=True) as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM request_logs WHERE created_at < ?", (cutoff_ts,)
+            ).fetchone()[0]
+            if not cnt:
+                return 0
+            conn.execute(
+                """
+                INSERT INTO daily_rollups (
+                    machine_id, date, app_type, provider_id, model, request_model, pricing_model,
+                    member_id, account_label, canonical_model, display_model, price_tier, model_group,
+                    request_count, success_count, input_tokens, output_tokens, cache_read_tokens,
+                    cache_creation_tokens, real_total_tokens, total_cost_usd, avg_latency_ms, updated_at
+                )
+                SELECT
+                    l.machine_id,
+                    date(l.created_at, 'unixepoch', 'localtime') AS d,
+                    l.app_type,
+                    l.provider_id,
+                    l.model,
+                    COALESCE(l.request_model, ''),
+                    '',
+                    l.member_id,
+                    l.account_label,
+                    l.canonical_model,
+                    l.display_model,
+                    l.price_tier,
+                    l.model_group,
+                    COUNT(*),
+                    SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END),
+                    SUM(l.input_tokens),
+                    SUM(l.output_tokens),
+                    SUM(l.cache_read_tokens),
+                    SUM(l.cache_creation_tokens),
+                    SUM(l.real_total_tokens),
+                    SUM(l.total_cost_usd),
+                    CAST(AVG(l.latency_ms) AS INTEGER),
+                    ?
+                FROM request_logs l
+                WHERE l.created_at < ?
+                GROUP BY l.machine_id, d, l.app_type, l.provider_id, l.model, COALESCE(l.request_model, '')
+                ON CONFLICT(machine_id, date, app_type, provider_id, model, request_model, pricing_model)
+                DO UPDATE SET
+                    request_count = daily_rollups.request_count + excluded.request_count,
+                    success_count = daily_rollups.success_count + excluded.success_count,
+                    input_tokens = daily_rollups.input_tokens + excluded.input_tokens,
+                    output_tokens = daily_rollups.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = daily_rollups.cache_read_tokens + excluded.cache_read_tokens,
+                    cache_creation_tokens = daily_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
+                    real_total_tokens = daily_rollups.real_total_tokens + excluded.real_total_tokens,
+                    total_cost_usd = daily_rollups.total_cost_usd + excluded.total_cost_usd,
+                    updated_at = excluded.updated_at
+                """,
+                (now, cutoff_ts),
+            )
+            cur = conn.execute("DELETE FROM request_logs WHERE created_at < ?", (cutoff_ts,))
+            return int(cur.rowcount or 0)
 
     # ------------------------------------------------------------------
     # Analytics & Dual-Window Queries

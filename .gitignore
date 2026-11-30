@@ -13,10 +13,12 @@ data/
 config.json
 state.json
 
-# Python / OS artifacts
+# Python / Node / Cloudflare Wrangler / OS artifacts
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 .pytest_cache/
+node_modules/
+.wrangler/
 .DS_Store

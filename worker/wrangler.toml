@@ -1,0 +1,24 @@
+name = "tracetogether"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Directly serves the minimalist single-file dashboard from ../server/static
+[assets]
+directory = "../server/static"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# Daily auto-archival cron (03:00 Asia/Shanghai = 19:00 UTC)
+[triggers]
+crons = ["0 19 * * *"]
+
+[vars]
+# Local timezone offset in minutes for date bucketing (480 = UTC+8 Asia/Shanghai)
+TZ_OFFSET_MINUTES = "480"
+# Retain per-request detail rows for 14 days; older rows auto-fold into daily_rollups
+RETAIN_DETAIL_DAYS = "14"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tracetogether-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

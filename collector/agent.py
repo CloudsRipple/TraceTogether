@@ -29,6 +29,7 @@ from ccsw_reader import (
     DailyRollupRecord,
     UsageLogRecord,
     collect_agy_native_incremental,
+    compute_local_midnight_cutoff,
     default_cc_switch_db_path,
     read_cc_switch_db,
 )
@@ -169,6 +170,7 @@ def run_sync_once(
     apps: Optional[Sequence[str]],
     db_path: Path,
     state_path: Path,
+    detail_days: int = 7,
     batch_size: int = 1000,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -178,6 +180,7 @@ def run_sync_once(
     since_rowid = int(state.get("db_last_rowid", 0))
     rollups_synced_hash = str(state.get("rollups_hash", ""))
     native_cursors: Dict[str, str] = dict(state.get("native_cursors", {}))
+    cutoff_ts = compute_local_midnight_cutoff(detail_days)
 
     logs_by_id: Dict[str, UsageLogRecord] = {}
     rollups: List[DailyRollupRecord] = []
@@ -187,6 +190,7 @@ def run_sync_once(
 
     use_db = source_mode in ("auto", "db", "both")
     use_native = source_mode in ("native", "both", "auto")
+    db_loaded = False
 
     if use_db and db_path.is_file():
         db_logs, db_rollups, new_db_ts, new_db_rowid = read_cc_switch_db(
@@ -195,17 +199,54 @@ def run_sync_once(
             since_created_at=since_ts,
             since_rowid=since_rowid,
             include_rollups=True,
+            detail_days=detail_days,
         )
         for rec in db_logs:
             logs_by_id[rec.request_id] = rec
         rollups = db_rollups
         used_sources.append("cc-switch.db")
+        db_loaded = True
 
     if use_native and (not apps or "agy" in apps):
         native_logs, new_native_cursors = collect_agy_native_incremental(native_cursors)
+        cold_native_buckets: Dict[Any, DailyRollupRecord] = {}
         for rec in native_logs:
+            if cutoff_ts > 0 and rec.created_at < cutoff_ts:
+                # Only fold cold native history when cc-switch.db is absent (otherwise DB already rolled it up)
+                if not db_loaded:
+                    d_str = time.strftime("%Y-%m-%d", time.localtime(rec.created_at))
+                    key = (d_str, rec.app_type, rec.provider_id, rec.model, rec.request_model or "", "")
+                    cur = cold_native_buckets.get(key)
+                    if cur is None:
+                        cold_native_buckets[key] = DailyRollupRecord(
+                            date=d_str,
+                            app_type=rec.app_type,
+                            provider_id=rec.provider_id,
+                            model=rec.model,
+                            request_model=rec.request_model or "",
+                            pricing_model="",
+                            request_count=1,
+                            success_count=1,
+                            input_tokens=rec.input_tokens,
+                            output_tokens=rec.output_tokens,
+                            cache_read_tokens=rec.cache_read_tokens,
+                            cache_creation_tokens=rec.cache_creation_tokens,
+                            total_cost_usd=rec.total_cost_usd,
+                            avg_latency_ms=rec.latency_ms,
+                        )
+                    else:
+                        cur.request_count += 1
+                        cur.success_count += 1
+                        cur.input_tokens += rec.input_tokens
+                        cur.output_tokens += rec.output_tokens
+                        cur.cache_read_tokens += rec.cache_read_tokens
+                        cur.cache_creation_tokens += rec.cache_creation_tokens
+                        cur.total_cost_usd = round(cur.total_cost_usd + rec.total_cost_usd, 8)
+                continue
             if rec.request_id not in logs_by_id:
                 logs_by_id[rec.request_id] = rec
+        if cold_native_buckets:
+            rollups.extend(cold_native_buckets.values())
         used_sources.append("agy_native")
     else:
         new_native_cursors = native_cursors
@@ -307,6 +348,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated app_types to sync (default: agy; use 'all' for all apps in cc-switch.db)",
     )
     p.add_argument("--db-path", type=Path, default=None, help="Override path to cc-switch.db")
+    p.add_argument(
+        "--detail-days",
+        type=int,
+        default=None,
+        help="Keep per-request detail logs for the last N days; older history auto-merges into daily rollups (default: 7; 0 = send all raw rows)",
+    )
     p.add_argument("--batch-size", type=int, default=1000, help="Max logs per HTTP request (1-5000)")
     p.add_argument("--interval", type=int, default=60, help="Polling interval in seconds (daemon mode)")
     p.add_argument("--once", action="store_true", help="Run once and exit")
@@ -325,6 +372,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     machine = args.machine or os.environ.get("TRACETOGETHER_MACHINE") or cfg.get("machine", "")
     account = args.account or os.environ.get("TRACETOGETHER_ACCOUNT") or cfg.get("account", "")
     source = args.source or os.environ.get("TRACETOGETHER_SOURCE") or cfg.get("source", "auto")
+    detail_days = (
+        args.detail_days
+        if args.detail_days is not None
+        else int(os.environ.get("TRACETOGETHER_DETAIL_DAYS") or cfg.get("detail_days", 7))
+    )
     apps_raw = args.apps or os.environ.get("TRACETOGETHER_APPS") or cfg.get("apps", "agy")
     db_path = (
         args.db_path
@@ -374,6 +426,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     apps=apps,
                     db_path=db_path,
                     state_path=state_path,
+                    detail_days=detail_days,
                     batch_size=args.batch_size,
                     dry_run=args.dry_run,
                 )
