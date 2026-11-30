@@ -32,18 +32,18 @@ class ModelSpec:
 # Unified pricing table ($ per 1M tokens) calibrated against CC Switch model_pricing
 # with bug fixes (e.g. gemini-4-hydrogen cache_read = 0.075, NOT 0.75).
 CANONICAL_CATALOG: Dict[str, ModelSpec] = {
-    # --- Gemini 4 Family ---
-    "gemini-4-neon": ModelSpec(
-        "gemini-4-neon", "Gemini 4 Neon", "gemini", "Gemini Pro-Top ($3/$15)",
-        3.00, 15.00, 0.15, 0.0,
-    ),
+    # --- Gemini 4 Family (Standard non-introductory API rates) ---
     "gemini-4-carbon": ModelSpec(
-        "gemini-4-carbon", "Gemini 4 Carbon", "gemini", "Gemini Pro ($2/$10)",
-        2.00, 10.00, 0.10, 0.0,
+        "gemini-4-carbon", "Gemini 4 Carbon", "gemini", "Gemini Flagship ($4/$20)",
+        4.00, 20.00, 0.20, 0.0,
     ),
     "gemini-4-argon": ModelSpec(
-        "gemini-4-argon", "Gemini 4 Argon", "gemini", "Gemini Pro ($2/$10)",
-        2.00, 10.00, 0.10, 0.0,
+        "gemini-4-argon", "Gemini 4 Argon", "gemini", "Gemini Flagship ($4/$20)",
+        4.00, 20.00, 0.20, 0.0,
+    ),
+    "gemini-4-neon": ModelSpec(
+        "gemini-4-neon", "Gemini 4 Neon", "gemini", "Gemini Pro ($3/$15)",
+        3.00, 15.00, 0.15, 0.0,
     ),
     "gemini-4-hydrogen": ModelSpec(
         "gemini-4-hydrogen", "Gemini 4 Hydrogen (Worker)", "gemini", "Gemini Worker/Mid ($1.5/$7.5)",
