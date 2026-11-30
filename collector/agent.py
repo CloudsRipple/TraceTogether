@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -123,6 +124,15 @@ def deterministic_hash(obj: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS context that works out-of-the-box on python.org macOS builds."""
+    if sys.platform == "darwin" and not os.environ.get("SSL_CERT_FILE"):
+        mac_ca = Path("/etc/ssl/cert.pem")
+        if mac_ca.is_file():
+            return ssl.create_default_context(cafile=str(mac_ca))
+    return ssl.create_default_context()
+
+
 def post_sync_batch(
     server_url: str,
     token: str,
@@ -133,6 +143,7 @@ def post_sync_batch(
     url = server_url.rstrip("/") + "/api/ingest/sync"
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     compressed = gzip.compress(raw, compresslevel=6)
+    ssl_ctx = _build_ssl_context() if url.lower().startswith("https://") else None
 
     last_err: Optional[Exception] = None
     for attempt in range(max_retries):
@@ -148,7 +159,7 @@ def post_sync_batch(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                 body = resp.read().decode("utf-8")
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as e:
