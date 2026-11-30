@@ -19,6 +19,7 @@ export interface Env {
   TRACETOGETHER_ADMIN_TOKEN?: string;
   TZ_OFFSET_MINUTES?: string;
   RETAIN_DETAIL_DAYS?: string;
+  MIN_RECORD_TS?: string;
 }
 
 const MAX_COMPRESSED_BYTES = 5 * 1024 * 1024;
@@ -314,10 +315,18 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
       ingested_at = excluded.ingested_at`
   );
 
+  const minRecordTs = Math.max(0, Number(env.MIN_RECORD_TS || "0") || 0);
+  const minRollupDate =
+    minRecordTs > 0
+      ? new Date((minRecordTs + tzOffsetSeconds(env)) * 1000).toISOString().slice(0, 10)
+      : "";
+
   let logsUpserted = 0;
   for (const r of requestLogs as Record<string, unknown>[]) {
     const reqId = String(r.request_id ?? "").trim();
     if (!reqId) continue;
+    const createdAt = Number(r.created_at || now);
+    if (minRecordTs > 0 && createdAt < minRecordTs) continue;
     const inp = Math.max(0, Number(r.input_tokens || 0));
     const out = Math.max(0, Number(r.output_tokens || 0));
     const cr = Math.max(0, Number(r.cache_read_tokens || 0));
@@ -393,6 +402,7 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
   for (const r of dailyRollups as Record<string, unknown>[]) {
     const dateStr = String(r.date ?? "").trim();
     if (!dateStr) continue;
+    if (minRollupDate && dateStr < minRollupDate) continue;
     const inp = Math.max(0, Number(r.input_tokens || 0));
     const out = Math.max(0, Number(r.output_tokens || 0));
     const cr = Math.max(0, Number(r.cache_read_tokens || 0));

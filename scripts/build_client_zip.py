@@ -54,6 +54,7 @@ def build_client_zip(
     token: str = "",
     account: str = "family-ultra",
     detail_days: int = 7,
+    since: str = "2026-11-29T12:00:00+08:00",
 ) -> Path:
     out_path = out_path.resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +64,7 @@ def build_client_zip(
         "token": token.strip(),
         "account": account.strip() or "family-ultra",
         "detail_days": int(detail_days),
+        "since": since.strip(),
         "source": "auto",
         "apps": "agy",
     }
@@ -96,6 +98,12 @@ def main() -> int:
     p.add_argument("--token", type=str, default="", help="Pre-fill ingest token inside ZIP defaults.json")
     p.add_argument("--account", type=str, default="family-ultra", help="Default family pool label")
     p.add_argument("--detail-days", type=int, default=7, help="Default hot detail retention days")
+    p.add_argument(
+        "--since",
+        type=str,
+        default="2026-11-29T12:00:00+08:00",
+        help="Earliest timestamp to upload (ISO-8601 or unix epoch seconds)",
+    )
     args = p.parse_args()
 
     built = build_client_zip(
@@ -104,6 +112,7 @@ def main() -> int:
         token=args.token,
         account=args.account,
         detail_days=args.detail_days,
+        since=args.since,
     )
     print(f"[build_client_zip] Built {built} ({built.stat().st_size:,} bytes)")
     return 0

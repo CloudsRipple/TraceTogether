@@ -34,6 +34,7 @@ from ccsw_reader import (
     default_cc_switch_db_path,
     get_real_home_dir,
     get_sqlite_file_sig,
+    parse_since_timestamp,
     read_cc_switch_db,
 )
 
@@ -190,6 +191,7 @@ def run_sync_once(
     state_path: Path,
     member_email: str = "",
     detail_days: int = 7,
+    min_created_at: int = 0,
     batch_size: int = 1000,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -202,10 +204,13 @@ def run_sync_once(
     prev_db_sig = str(state.get("db_file_sig", ""))
     native_cursors: Dict[str, Any] = dict(state.get("native_cursors", {}))
     cutoff_ts = compute_local_midnight_cutoff(detail_days)
+    min_ts = max(0, int(min_created_at or 0))
 
-    # Cold history (< cutoff_ts) is immutable within the same local calendar day!
-    # Re-scanning 70k+ cold rows every 2 minutes wastes ~50 GB/day of SSD reads.
-    need_cold_rollups = (not rollups_synced_hash) or (prev_rollup_cutoff != cutoff_ts)
+    # Cold history (min_ts <= ts < cutoff_ts) is immutable within the same local calendar day.
+    # If cutoff_ts <= min_ts, there is no cold history at all -> 0 cold DB scans!
+    need_cold_rollups = (cutoff_ts > min_ts) and (
+        (not rollups_synced_hash) or (prev_rollup_cutoff != cutoff_ts)
+    )
 
     logs_by_id: Dict[str, UsageLogRecord] = {}
     rollups: List[DailyRollupRecord] = []
@@ -232,21 +237,26 @@ def run_sync_once(
                 since_rowid=since_rowid,
                 include_rollups=need_cold_rollups,
                 detail_days=detail_days,
+                min_created_at=min_ts,
             )
             for rec in db_logs:
+                if min_ts > 0 and rec.created_at < min_ts:
+                    continue
                 logs_by_id[rec.request_id] = rec
             rollups = db_rollups
             used_sources.append("cc-switch.db")
             db_loaded = True
 
     if use_native and (not apps or "agy" in apps):
-        # When cc-switch.db already covers cold history (< cutoff_ts), skip cold transcripts at stat()!
-        native_min_mtime = cutoff_ts if db_loaded and cutoff_ts > 0 else 0
+        # Skip transcripts untouched since max(min_ts, cutoff_ts if db_loaded) at stat()!
+        native_min_mtime = max(cutoff_ts if db_loaded and cutoff_ts > 0 else 0, min_ts)
         native_logs, new_native_cursors = collect_agy_native_incremental(
             native_cursors, min_mtime_ts=native_min_mtime
         )
         cold_native_buckets: Dict[Any, DailyRollupRecord] = {}
         for rec in native_logs:
+            if min_ts > 0 and rec.created_at < min_ts:
+                continue
             if cutoff_ts > 0 and rec.created_at < cutoff_ts:
                 # Only fold cold native history when cc-switch.db is absent (otherwise DB already rolled it up)
                 if not db_loaded:
@@ -422,6 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Keep per-request detail logs for the last N days; older history auto-merges into daily rollups (default: 7; 0 = send all raw rows)",
     )
+    p.add_argument(
+        "--since",
+        type=str,
+        default="",
+        help="Earliest timestamp to upload (ISO-8601 or unix epoch seconds, e.g. 2026-11-29T12:00:00+08:00). Older records are never uploaded.",
+    )
     p.add_argument("--batch-size", type=int, default=1000, help="Max logs per HTTP request (1-5000)")
     p.add_argument("--interval", type=int, default=120, help="Polling interval in seconds (daemon/service mode)")
     p.add_argument("--once", action="store_true", help="Run once and exit")
@@ -505,6 +521,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             or 7
         )
     )
+    since_raw = (
+        args.since
+        or os.environ.get("TRACETOGETHER_SINCE")
+        or cfg.get("since")
+        or defaults.get("since", "")
+    )
+    min_created_at = parse_since_timestamp(since_raw)
     apps_raw = (
         args.apps
         or os.environ.get("TRACETOGETHER_APPS")
@@ -559,6 +582,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 db_path=db_path,
                 state_path=state_file_path(),
                 detail_days=detail_days,
+                min_created_at=min_created_at,
                 batch_size=args.batch_size,
             )
             ok, svc_msg, saved_cfg = install_background_service(
@@ -569,6 +593,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 email=email,
                 account=account,
                 detail_days=detail_days,
+                since=str(since_raw or ""),
                 interval_sec=args.interval,
             )
             if not ok:
@@ -623,6 +648,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     db_path=db_path,
                     state_path=state_path,
                     detail_days=detail_days,
+                    min_created_at=min_created_at,
                     batch_size=args.batch_size,
                     dry_run=args.dry_run,
                 )

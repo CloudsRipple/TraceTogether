@@ -179,6 +179,29 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set:
     return {r["name"] for r in rows}
 
 
+def parse_since_timestamp(value: Any) -> int:
+    """Parse an ISO-8601 datetime string or unix timestamp into epoch seconds (0 = disabled)."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        num = int(value)
+        return max(0, num // 1000 if num > 10_000_000_000 else num)
+    text = str(value).strip()
+    if not text or text == "0":
+        return 0
+    if text.isdigit():
+        num = int(text)
+        return max(0, num // 1000 if num > 10_000_000_000 else num)
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return max(0, int(dt.timestamp()))
+    except ValueError:
+        return 0
+
+
 def compute_local_midnight_cutoff(detail_days: int) -> int:
     """Return unix timestamp of local midnight after (today - detail_days).
 
@@ -210,22 +233,26 @@ def read_cc_switch_db(
     lookback_seconds: int = 300,
     include_rollups: bool = True,
     detail_days: int = 7,
+    min_created_at: int = 0,
     limit: Optional[int] = None,
 ) -> Tuple[List[UsageLogRecord], List[DailyRollupRecord], int, int]:
     """Read usage logs and daily rollups from ~/.cc-switch/cc-switch.db (read-only).
 
     Hot/Cold Tiered Strategy:
-    - Hot rows (`created_at >= local_midnight(today - detail_days)`): returned as
-      incremental per-request `UsageLogRecord`s using both `since_rowid` and
+    - Hot rows (`created_at >= max(local_midnight(today - detail_days), min_created_at)`):
+      returned as incremental per-request `UsageLogRecord`s using both `since_rowid` and
       `since_created_at - lookback_seconds`.
-    - Cold rows (`created_at < cutoff`): aggregated directly in SQLite by local date
-      & model and merged with `usage_daily_rollups`, cutting 70k+ old detail rows down
-      to ~150 compact daily rollup rows with zero double-counting.
+    - Cold rows (`min_created_at <= created_at < cutoff`): aggregated directly in SQLite by
+      local date & model and merged with `usage_daily_rollups`, cutting 70k+ old detail rows
+      down to ~150 compact daily rollup rows with zero double-counting.
+    - Anything strictly older than `min_created_at` is completely ignored.
     """
     if not db_path.is_file():
         return [], [], since_created_at, since_rowid
 
     cutoff_ts = compute_local_midnight_cutoff(detail_days)
+    hot_floor = max(cutoff_ts, int(min_created_at or 0))
+    min_ts = max(0, int(min_created_at or 0))
     conn = _open_sqlite_readonly(db_path)
     try:
         tables = {
@@ -347,15 +374,15 @@ def read_cc_switch_db(
                         )
                     )
 
-            # 1) Hot detail rows (>= cutoff_ts) without index-defeating OR:
+            # 1) Hot detail rows (>= hot_floor) without index-defeating OR:
             if effective_since_rowid > 0 and since_created_at > 0 and not limit:
                 # 1a) O(delta) INTEGER PRIMARY KEY seek for newly inserted rows (unary + prevents secondary index hijack)
                 if cur_max_rowid > effective_since_rowid:
                     pk_where = ["l.rowid > ?"]
                     pk_params: List[Any] = [effective_since_rowid]
-                    if cutoff_ts > 0:
+                    if hot_floor > 0:
                         pk_where.append("+l.created_at >= ?")
-                        pk_params.append(cutoff_ts)
+                        pk_params.append(hot_floor)
                     if app_types:
                         placeholders = ", ".join("?" for _ in app_types)
                         pk_where.append(f"+l.app_type IN ({placeholders})")
@@ -366,7 +393,7 @@ def read_cc_switch_db(
                     )
 
                 # 1b) Narrow idx_request_logs_app_created_at seek ONLY for the tiny lookback tail (e.g. last 180s)
-                lb_floor = max(cutoff_ts, since_created_at - lookback_seconds)
+                lb_floor = max(hot_floor, since_created_at - lookback_seconds)
                 if cur_max_ts >= lb_floor and lookback_seconds > 0:
                     lb_where = ["l.created_at >= ?"]
                     lb_params: List[Any] = [lb_floor]
@@ -379,16 +406,16 @@ def read_cc_switch_db(
                         lb_params,
                     )
             else:
-                # Initial sync (since_rowid == 0): single range scan over last `detail_days` via idx_request_logs_app_created_at
+                # Initial sync (since_rowid == 0): single range scan over hot rows via idx_request_logs_app_created_at
                 init_where: List[str] = []
                 init_params: List[Any] = []
                 if app_types:
                     placeholders = ", ".join("?" for _ in app_types)
                     init_where.append(f"l.app_type IN ({placeholders})")
                     init_params.extend(app_types)
-                if cutoff_ts > 0:
+                if hot_floor > 0:
                     init_where.append("l.created_at >= ?")
-                    init_params.append(cutoff_ts)
+                    init_params.append(hot_floor)
                 where_sql = f"WHERE {' AND '.join(init_where)}" if init_where else ""
                 _consume_query(
                     f"{select_cols} {where_sql} ORDER BY l.created_at ASC, l.rowid ASC{limit_clause}",
@@ -396,10 +423,13 @@ def read_cc_switch_db(
                 )
             logs.sort(key=lambda r: (r.created_at, r.request_id))
 
-            # 2) Cold detail rows (< cutoff_ts) -> folded directly into daily_rollups
-            if include_rollups and cutoff_ts > 0:
+            # 2) Cold detail rows (min_ts <= created_at < cutoff_ts) -> folded directly into daily_rollups
+            if include_rollups and cutoff_ts > 0 and cutoff_ts > min_ts:
                 cold_where = ["l.created_at < ?"]
                 cold_params: List[Any] = [cutoff_ts]
+                if min_ts > 0:
+                    cold_where.append("l.created_at >= ?")
+                    cold_params.append(min_ts)
                 if app_types:
                     placeholders = ", ".join("?" for _ in app_types)
                     cold_where.append(f"l.app_type IN ({placeholders})")
@@ -446,7 +476,7 @@ def read_cc_switch_db(
                         )
                     )
 
-        if include_rollups and "usage_daily_rollups" in tables:
+        if include_rollups and "usage_daily_rollups" in tables and (cutoff_ts == 0 or cutoff_ts > min_ts):
             rcols = _table_columns(conn, "usage_daily_rollups")
             has_sem = "input_token_semantics" in rcols
             fresh_expr = _fresh_input_sql("r") if has_sem else "r.input_tokens"
@@ -458,6 +488,10 @@ def read_cc_switch_db(
                 placeholders = ", ".join("?" for _ in app_types)
                 r_where.append(f"r.app_type IN ({placeholders})")
                 r_params.extend(app_types)
+            if min_ts > 0:
+                min_date_str = datetime.fromtimestamp(min_ts).astimezone().strftime("%Y-%m-%d")
+                r_where.append("r.date >= ?")
+                r_params.append(min_date_str)
             where_sql = f"WHERE {' AND '.join(r_where)}" if r_where else ""
             rsql = f"""
                 SELECT

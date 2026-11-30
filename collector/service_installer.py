@@ -61,6 +61,7 @@ def write_user_config(
     email: str,
     account: str = "family-ultra",
     detail_days: int = 7,
+    since: str = "",
 ) -> Path:
     cfg_path = config_file_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,6 +82,7 @@ def write_user_config(
             "source": existing.get("source", "auto"),
             "apps": existing.get("apps", "agy"),
             "detail_days": int(detail_days),
+            "since": since.strip() or str(existing.get("since", "")).strip(),
         }
     )
     tmp = cfg_path.with_suffix(".json.tmp")
@@ -241,6 +243,7 @@ def install_background_service(
     email: str,
     account: str = "family-ultra",
     detail_days: int = 7,
+    since: str = "",
     interval_sec: int = 120,
 ) -> Tuple[bool, str, Path]:
     staged = stage_runtime_files(src_dir)
@@ -251,6 +254,7 @@ def install_background_service(
         email=email,
         account=account,
         detail_days=detail_days,
+        since=since,
     )
     if sys.platform == "darwin":
         ok, msg = _install_macos(staged, cfg_path, interval_sec)

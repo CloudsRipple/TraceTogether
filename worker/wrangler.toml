@@ -17,6 +17,8 @@ crons = ["0 19 * * *"]
 TZ_OFFSET_MINUTES = "480"
 # Retain per-request detail rows for 14 days; older rows auto-fold into daily_rollups
 RETAIN_DETAIL_DAYS = "14"
+# Hard start epoch: ignore any records older than 2026-11-29 12:00:00 UTC+8
+MIN_RECORD_TS = "1795924800"
 
 [[d1_databases]]
 binding = "DB"

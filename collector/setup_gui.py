@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from agent import load_bundled_defaults, load_json_file, run_sync_once
-from ccsw_reader import default_cc_switch_db_path, discover_agy_transcripts
+from ccsw_reader import default_cc_switch_db_path, discover_agy_transcripts, parse_since_timestamp
 from service_installer import (
     config_file_path,
     install_background_service,
@@ -351,6 +351,8 @@ def run_setup_gui() -> int:
                         return
 
                     # 1. Run initial sync first so bad URL/token fails immediately with clear feedback
+                    saved_cfg = load_json_file(config_file_path())
+                    since_raw = str(saved_cfg.get("since") or defaults.get("since", "")).strip()
                     sync_res = run_sync_once(
                         server_url=server,
                         token=token,
@@ -363,6 +365,7 @@ def run_setup_gui() -> int:
                         db_path=default_cc_switch_db_path(),
                         state_path=state_file_path(),
                         detail_days=7,
+                        min_created_at=parse_since_timestamp(since_raw),
                     )
                     # 2. Register OS background service
                     ok, svc_msg, _ = install_background_service(
@@ -372,6 +375,7 @@ def run_setup_gui() -> int:
                         member=member,
                         email=email,
                         account=account,
+                        since=since_raw,
                     )
                     if not ok:
                         self._send_json({"ok": False, "error": svc_msg}, 500)
