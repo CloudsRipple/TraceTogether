@@ -7,11 +7,12 @@ data/
 *.db-wal
 *.db-shm
 
-# Secrets & local configs
+# Secrets & local configs / pre-configured client bundles
 .env
 .env.*
 config.json
 state.json
+dist/
 
 # Python / Node / Cloudflare Wrangler / OS artifacts
 __pycache__/

@@ -610,8 +610,9 @@
       <div style="border-top:1px solid var(--border);padding-top:14px">
         <div style="font-size:12.5px;font-weight:600;margin-bottom:8px">添加成员</div>
         <div style="display:flex;flex-wrap:wrap;gap:8px">
-          <input id="mName" placeholder="成员名" style="flex:1;min-width:120px" />
-          <input id="mAccount" placeholder="账号组" value="default" style="width:130px" />
+          <input id="mName" placeholder="成员名" style="width:110px" />
+          <input id="mEmail" placeholder="家庭组邮箱（可选）" style="flex:1;min-width:150px" />
+          <input id="mAccount" placeholder="账号组" value="family-ultra" style="width:110px" />
           <button class="btn btn-primary" id="btnSaveMember">添加</button>
         </div>
       </div>
@@ -822,6 +823,7 @@
             <div class="list-row">
               <div class="row-main">
                 <div class="row-name">${esc(m.display_name)}</div>
+                ${m.notes ? `<div class="row-sub mono" style="font-size:11px">${esc(m.notes)}</div>` : ""}
                 <div class="mini-bar"><div class="mini-fill" style="width:${Math.min(100, m.share_pct)}%"></div></div>
               </div>
               <div class="row-right">
@@ -843,7 +845,7 @@
         ? data.machines.map(mac => `
             <tr>
               <td class="mono" style="font-size:12px"><i class="dot ${mac.is_fresh ? "dot-ok" : "dot-warn"}" style="margin-right:6px"></i>${esc(mac.machine_id)}</td>
-              <td>${esc(mac.member_name)}</td>
+              <td>${esc(mac.member_name)}${mac.member_email ? `<div class="mono" style="font-size:11px;color:var(--muted)">${esc(mac.member_email)}</div>` : ""}</td>
               <td class="mono" style="font-size:12px;color:${mac.is_fresh ? "var(--ok)" : "var(--warn)"}">${fmtRel(mac.last_seen_at)}</td>
               <td>
                 <select class="machine-reassign" data-machine="${esc(mac.machine_id)}" style="padding:3px 6px;font-size:12px">
@@ -1183,9 +1185,14 @@
       if (!name) return showToast("请输入成员名");
       await api("/api/members", {
         method: "POST",
-        body: JSON.stringify({ display_name: name, account_label: $("mAccount").value.trim() || "default" }),
+        body: JSON.stringify({
+          display_name: name,
+          account_label: $("mAccount").value.trim() || "family-ultra",
+          notes: $("mEmail").value.trim(),
+        }),
       });
       $("mName").value = "";
+      $("mEmail").value = "";
       showToast("已添加成员");
       loadAll();
     });

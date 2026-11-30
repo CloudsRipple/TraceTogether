@@ -101,8 +101,25 @@ class DailyRollupRecord:
         return asdict(self)
 
 
+def get_real_home_dir() -> Path:
+    """Resolve the real OS user profile directory across Windows, macOS, and Linux.
+
+    Matches CC Switch `src-tauri/src/config.rs::get_home_dir`: on Windows, Git Bash /
+    MSYS may inject a custom `HOME` that differs from `C:\\Users\\<User>`, so prefer
+    `USERPROFILE` on Windows before `Path.home()`.
+    """
+    override = os.environ.get("CC_SWITCH_TEST_HOME", "").strip()
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        up = os.environ.get("USERPROFILE", "").strip()
+        if up:
+            return Path(up)
+    return Path.home()
+
+
 def default_cc_switch_dir(home: Optional[Path] = None) -> Path:
-    base = home or Path.home()
+    base = home or get_real_home_dir()
     return base / ".cc-switch"
 
 
@@ -111,10 +128,9 @@ def default_cc_switch_db_path(home: Optional[Path] = None) -> Path:
 
 
 def _open_sqlite_readonly(path: Path, busy_timeout_ms: int = 3000) -> sqlite3.Connection:
-    # URI read-only open ensures we never create or modify the database file,
-    # while still reading live WAL snapshots cleanly.
-    encoded = quote(str(path.resolve()), safe="/:")
-    uri = f"file:{encoded}?mode=ro"
+    # Path.as_uri() produces valid RFC 8089 `file:///C:/Users/...` on Windows
+    # and `file:///Users/...` on macOS/Linux so read-only WAL opens work everywhere.
+    uri = f"{path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000.0)
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
     conn.row_factory = sqlite3.Row
@@ -647,7 +663,7 @@ def _parse_timestamp_to_seconds(value: Any) -> int:
 
 def agy_session_roots(home: Optional[Path] = None) -> List[Path]:
     """Ported from `session_manager/providers/agy.rs::session_sources_for`."""
-    base = home or Path.home()
+    base = home or get_real_home_dir()
     gemini = base / ".gemini"
     roots: List[Path] = [
         gemini / "antigravity-cli" / "brain",

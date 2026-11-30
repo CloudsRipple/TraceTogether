@@ -31,12 +31,13 @@ from ccsw_reader import (
     collect_agy_native_incremental,
     compute_local_midnight_cutoff,
     default_cc_switch_db_path,
+    get_real_home_dir,
     read_cc_switch_db,
 )
 
-AGENT_VERSION = "0.2.0"
-DEFAULT_CONFIG_PATH = Path.home() / ".tracetogether" / "config.json"
-DEFAULT_STATE_PATH = Path.home() / ".tracetogether" / "state.json"
+AGENT_VERSION = "0.3.0"
+DEFAULT_CONFIG_PATH = get_real_home_dir() / ".tracetogether" / "config.json"
+DEFAULT_STATE_PATH = get_real_home_dir() / ".tracetogether" / "state.json"
 SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._:@-]+")
 
 
@@ -47,6 +48,11 @@ def load_json_file(path: Path) -> Dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def load_bundled_defaults(src_dir: Optional[Path] = None) -> Dict[str, Any]:
+    base = src_dir or Path(__file__).resolve().parent
+    return load_json_file(base / "defaults.json")
 
 
 def save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
@@ -170,6 +176,7 @@ def run_sync_once(
     apps: Optional[Sequence[str]],
     db_path: Path,
     state_path: Path,
+    member_email: str = "",
     detail_days: int = 7,
     batch_size: int = 1000,
     dry_run: bool = False,
@@ -262,6 +269,8 @@ def run_sync_once(
         return {
             "dry_run": True,
             "machine_id": effective_machine,
+            "member_name": member_name,
+            "member_email": member_email.strip(),
             "sources": used_sources,
             "logs_ready": len(all_logs),
             "rollups_ready": len(send_rollups),
@@ -281,6 +290,7 @@ def run_sync_once(
     for idx, chunk in enumerate(chunks):
         payload = {
             "member_name": member_name,
+            "member_email": member_email.strip(),
             "machine_id": effective_machine,
             "hostname": socket.gethostname(),
             "os_platform": f"{platform.system()} {platform.release()}",
@@ -330,11 +340,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="JSON config file path")
     p.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH, help="Local sync cursor state file")
-    p.add_argument("--server", type=str, default="", help="Server base URL (e.g. http://1.2.3.4:8787)")
+    p.add_argument("--server", type=str, default="", help="Server base URL (e.g. https://xxx.workers.dev)")
     p.add_argument("--token", type=str, default="", help="Ingest auth token")
-    p.add_argument("--member", type=str, default="", help="Authorized member display name")
+    p.add_argument("--member", type=str, default="", help="Authorized member display name / nickname")
+    p.add_argument("--email", type=str, default="", help="Family-group Google email for display")
     p.add_argument("--machine", type=str, default="", help="Unique stable machine ID (auto-persisted if omitted)")
-    p.add_argument("--account", type=str, default="", help="Family group / account label (optional)")
+    p.add_argument("--account", type=str, default="", help="Family group / shared quota pool label (default: family-ultra)")
     p.add_argument(
         "--source",
         choices=("auto", "db", "native", "both"),
@@ -355,8 +366,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep per-request detail logs for the last N days; older history auto-merges into daily rollups (default: 7; 0 = send all raw rows)",
     )
     p.add_argument("--batch-size", type=int, default=1000, help="Max logs per HTTP request (1-5000)")
-    p.add_argument("--interval", type=int, default=60, help="Polling interval in seconds (daemon mode)")
+    p.add_argument("--interval", type=int, default=120, help="Polling interval in seconds (daemon/service mode)")
     p.add_argument("--once", action="store_true", help="Run once and exit")
+    p.add_argument("--gui", action="store_true", help="Launch local browser Setup Wizard GUI")
+    p.add_argument(
+        "--install",
+        action="store_true",
+        help="Install silent OS background sync service (outside Antigravity) and run initial sync",
+    )
+    p.add_argument("--uninstall", action="store_true", help="Remove OS background sync service")
     p.add_argument("--reset-cursor", action="store_true", help="Reset sync cursors (preserves machine_id)")
     p.add_argument("--dry-run", action="store_true", help="Read local data without uploading")
     return p
@@ -364,20 +382,79 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.gui:
+        from setup_gui import run_setup_gui
+
+        return run_setup_gui()
+
+    if args.uninstall:
+        from service_installer import uninstall_background_service
+
+        ok, msg = uninstall_background_service()
+        print(f"[collector] {msg}")
+        return 0 if ok else 1
+
+    src_dir = Path(__file__).resolve().parent
+    defaults = load_bundled_defaults(src_dir)
     cfg = load_json_file(args.config)
 
-    server = args.server or os.environ.get("TRACETOGETHER_URL") or cfg.get("server", "")
-    token = args.token or os.environ.get("TRACETOGETHER_TOKEN") or cfg.get("token", "")
-    member = args.member or os.environ.get("TRACETOGETHER_MEMBER") or cfg.get("member", "")
+    server = (
+        args.server
+        or os.environ.get("TRACETOGETHER_URL")
+        or cfg.get("server")
+        or defaults.get("server", "")
+    )
+    token = (
+        args.token
+        or os.environ.get("TRACETOGETHER_TOKEN")
+        or cfg.get("token")
+        or defaults.get("token", "")
+    )
+    member = (
+        args.member
+        or os.environ.get("TRACETOGETHER_MEMBER")
+        or cfg.get("member")
+        or defaults.get("member", "")
+    )
+    email = (
+        args.email
+        or os.environ.get("TRACETOGETHER_EMAIL")
+        or cfg.get("email")
+        or defaults.get("email", "")
+    )
     machine = args.machine or os.environ.get("TRACETOGETHER_MACHINE") or cfg.get("machine", "")
-    account = args.account or os.environ.get("TRACETOGETHER_ACCOUNT") or cfg.get("account", "")
-    source = args.source or os.environ.get("TRACETOGETHER_SOURCE") or cfg.get("source", "auto")
+    account = (
+        args.account
+        or os.environ.get("TRACETOGETHER_ACCOUNT")
+        or cfg.get("account")
+        or defaults.get("account")
+        or "family-ultra"
+    )
+    source = (
+        args.source
+        or os.environ.get("TRACETOGETHER_SOURCE")
+        or cfg.get("source")
+        or defaults.get("source")
+        or "auto"
+    )
     detail_days = (
         args.detail_days
         if args.detail_days is not None
-        else int(os.environ.get("TRACETOGETHER_DETAIL_DAYS") or cfg.get("detail_days", 7))
+        else int(
+            os.environ.get("TRACETOGETHER_DETAIL_DAYS")
+            or cfg.get("detail_days")
+            or defaults.get("detail_days")
+            or 7
+        )
     )
-    apps_raw = args.apps or os.environ.get("TRACETOGETHER_APPS") or cfg.get("apps", "agy")
+    apps_raw = (
+        args.apps
+        or os.environ.get("TRACETOGETHER_APPS")
+        or cfg.get("apps")
+        or defaults.get("apps")
+        or "agy"
+    )
     db_path = (
         args.db_path
         or (Path(cfg["db_path"]).expanduser() if cfg.get("db_path") else default_cc_switch_db_path())
@@ -396,14 +473,75 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         apps = [a.strip() for a in str(apps_raw).split(",") if a.strip()] or ["agy"]
 
+    if args.install:
+        from service_installer import install_background_service, state_file_path
+
+        if not server or not token:
+            print(
+                "Error: --server and --token are required (either via flags or pre-filled in defaults.json).",
+                file=sys.stderr,
+            )
+            return 2
+        if not member:
+            print("Error: --member <你的称呼> is required for --install.", file=sys.stderr)
+            return 2
+        if not email or "@" not in email:
+            print("Error: --email <加入家庭组的Google邮箱> is required for --install.", file=sys.stderr)
+            return 2
+
+        try:
+            sync_summary = run_sync_once(
+                server_url=server,
+                token=token,
+                member_name=member,
+                member_email=email,
+                machine_id=machine,
+                account_label=account,
+                source_mode=source,
+                apps=apps,
+                db_path=db_path,
+                state_path=state_file_path(),
+                detail_days=detail_days,
+                batch_size=args.batch_size,
+            )
+            ok, svc_msg, saved_cfg = install_background_service(
+                src_dir=src_dir,
+                server=server,
+                token=token,
+                member=member,
+                email=email,
+                account=account,
+                detail_days=detail_days,
+                interval_sec=args.interval,
+            )
+            if not ok:
+                print(f"[collector] Background service registration failed: {svc_msg}", file=sys.stderr)
+                return 1
+            print(
+                json.dumps(
+                    {
+                        "installed": True,
+                        "service": svc_msg,
+                        "config_path": str(saved_cfg),
+                        "initial_sync": sync_summary,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        except Exception as exc:
+            print(f"[collector] Install failed: {exc}", file=sys.stderr)
+            return 1
+
     if not args.dry_run and not server:
-        print("Error: --server (or TRACETOGETHER_URL / config.json server) is required.", file=sys.stderr)
+        print("Error: --server (or TRACETOGETHER_URL / config.json / defaults.json) is required.", file=sys.stderr)
         return 2
     if not member:
         member = os.environ.get("USER") or os.environ.get("USERNAME") or socket.gethostname()
 
     print(
-        f"[collector] member={member} source={source} "
+        f"[collector] member={member} email={email or '-'} source={source} "
         f"apps={apps or 'ALL'} db={db_path}"
     )
 
@@ -420,6 +558,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     server_url=server,
                     token=token,
                     member_name=member,
+                    member_email=email,
                     machine_id=machine,
                     account_label=account,
                     source_mode=source,

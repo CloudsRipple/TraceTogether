@@ -371,9 +371,116 @@ def test_concurrency_security_and_collector_stability() -> None:
         print("[OK] Concurrent 8-thread SQLite stress test (200 exact deduplicated rows), 413/400 guards, and stable collector IDs passed!")
 
 
+def test_member_email_defaults_and_client_zip_packaging() -> None:
+    import zipfile
+
+    import agent as collector_agent
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from build_client_zip import build_client_zip
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        tmp_db = tmp_path / "email_test.db"
+        server_app.db = TraceDB(tmp_db)
+        server_app.INGEST_TOKEN = "zip-test-token"
+        server_app.ADMIN_TOKEN = ""
+        client = TestClient(server_app.app)
+
+        # 1. Test member_email persistence & update across syncs
+        r1 = client.post(
+            "/api/ingest/sync",
+            json={
+                "member_name": "小明",
+                "member_email": "xiaoming@gmail.com",
+                "machine_id": "win11-xiaoming",
+                "hostname": "XIAOMING-PC",
+                "os_platform": "Windows 11",
+                "account_label": "family-ultra",
+                "request_logs": [],
+                "daily_rollups": [],
+            },
+            headers={"X-Ingest-Token": "zip-test-token"},
+        )
+        assert r1.status_code == 200
+
+        ov = client.get("/api/dashboard/overview?range=7d&account_label=family-ultra").json()
+        assert len(ov["members"]) == 1
+        assert ov["members"][0]["display_name"] == "小明"
+        assert ov["members"][0]["notes"] == "xiaoming@gmail.com"
+        assert ov["machines"][0]["member_email"] == "xiaoming@gmail.com"
+
+        # Re-running setup on the same machine_id with updated email/nickname updates cleanly
+        r2 = client.post(
+            "/api/ingest/sync",
+            json={
+                "member_name": "小明Pro",
+                "member_email": "xm.ultra@gmail.com",
+                "machine_id": "win11-xiaoming",
+                "account_label": "family-ultra",
+                "request_logs": [],
+                "daily_rollups": [],
+            },
+            headers={"X-Ingest-Token": "zip-test-token"},
+        )
+        assert r2.status_code == 200
+        ov2 = client.get("/api/dashboard/overview?range=7d&account_label=family-ultra").json()
+        assert ov2["members"][0]["display_name"] == "小明Pro"
+        assert ov2["members"][0]["notes"] == "xm.ultra@gmail.com"
+
+        # 2. Test build_client_zip produces a valid, self-contained cross-platform archive
+        zip_out = tmp_path / "TraceTogether-Client.zip"
+        build_client_zip(
+            out_path=zip_out,
+            server="https://example.workers.dev/",
+            token="preconfigured-secret",
+            account="family-ultra",
+            detail_days=7,
+        )
+        assert zip_out.is_file()
+
+        extract_dir = tmp_path / "extracted"
+        with zipfile.ZipFile(zip_out, "r") as zf:
+            names = set(zf.namelist())
+            expected = {
+                "TraceTogether-Client/agent.py",
+                "TraceTogether-Client/ccsw_reader.py",
+                "TraceTogether-Client/service_installer.py",
+                "TraceTogether-Client/setup_gui.py",
+                "TraceTogether-Client/双击安装-Mac.command",
+                "TraceTogether-Client/双击安装-Windows.bat",
+                "TraceTogether-Client/INSTALL_FOR_AI.md",
+                "TraceTogether-Client/README-安装说明.txt",
+                "TraceTogether-Client/defaults.json",
+            }
+            assert expected.issubset(names), f"Missing files in zip: {expected - names}"
+
+            # Check Mac launcher has executable permission bit preserved
+            mac_info = zf.getinfo("TraceTogether-Client/双击安装-Mac.command")
+            assert ((mac_info.external_attr >> 16) & 0o111) != 0
+
+            # Check Windows .bat uses CRLF line endings
+            win_raw = zf.read("TraceTogether-Client/双击安装-Windows.bat")
+            assert b"\r\n" in win_raw and b"setup_gui.py" in win_raw
+
+            zf.extractall(extract_dir)
+
+        bundled = collector_agent.load_bundled_defaults(extract_dir / "TraceTogether-Client")
+        assert bundled["server"] == "https://example.workers.dev"
+        assert bundled["token"] == "preconfigured-secret"
+        assert bundled["account"] == "family-ultra"
+
+        # Ensure repo collector/defaults.json remained clean (no leaked token!)
+        repo_defaults = collector_agent.load_bundled_defaults(ROOT / "collector")
+        assert repo_defaults.get("token", "") == ""
+        assert repo_defaults.get("server", "") == ""
+        print("[OK] Member email display, re-binding, and cross-platform Client ZIP builder verified!")
+
+
 if __name__ == "__main__":
     test_fuzzy_model_normalization_on_all_real_db_models()
     test_real_local_cc_switch_db_and_native_parser()
     test_authorized_fleet_reconciliation_and_sneaky_drop_detection()
     test_concurrency_security_and_collector_stability()
+    test_member_email_defaults_and_client_zip_packaging()
     print("ALL E2E TESTS PASSED")

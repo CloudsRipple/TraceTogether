@@ -6,21 +6,10 @@
  */
 
 import { CANONICAL_CATALOG, estimateCostUsd, resolveModelSpec } from "./model_catalog";
-import { INDEX_HTML_GZ_B64 } from "./ui_html";
+import { INDEX_HTML } from "./ui_html";
 
-let cachedHtmlPromise: Promise<string> | null = null;
 function getIndexHtml(): Promise<string> {
-  if (!cachedHtmlPromise) {
-    cachedHtmlPromise = (async () => {
-      const bin = atob(INDEX_HTML_GZ_B64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const ds = new DecompressionStream("gzip");
-      const text = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();
-      return text;
-    })();
-  }
-  return cachedHtmlPromise;
+  return Promise.resolve(INDEX_HTML);
 }
 
 export interface Env {
@@ -171,29 +160,40 @@ async function readBoundedBody(req: Request): Promise<{ ok: true; text: string }
   return { ok: true, text: new TextDecoder().decode(raw) };
 }
 
-async function ensureMember(db: D1Database, memberName: string, accountLabel: string): Promise<string> {
+async function ensureMember(
+  db: D1Database,
+  memberName: string,
+  accountLabel: string,
+  memberEmail = ""
+): Promise<string> {
   const name = memberName.trim() || "unknown";
   const acct = accountLabel.trim() || "default";
+  const email = memberEmail.trim().slice(0, 160);
   const slug = slugifyMemberId(name);
   const existing = await db
-    .prepare("SELECT id, account_label FROM members WHERE lower(display_name) = lower(?) OR id = ? LIMIT 1")
+    .prepare("SELECT id, account_label, notes FROM members WHERE lower(display_name) = lower(?) OR id = ? LIMIT 1")
     .bind(name, slug)
-    .first<{ id: string; account_label: string }>();
+    .first<{ id: string; account_label: string; notes: string }>();
   const now = Math.floor(Date.now() / 1000);
   if (existing) {
-    if (acct !== "default" && (!existing.account_label || existing.account_label === "default")) {
+    const newAcct =
+      acct !== "default" && (!existing.account_label || existing.account_label === "default")
+        ? acct
+        : existing.account_label;
+    const newNotes = email || existing.notes || "";
+    if (newAcct !== existing.account_label || newNotes !== (existing.notes || "")) {
       await db
-        .prepare("UPDATE members SET account_label = ?, updated_at = ? WHERE id = ?")
-        .bind(acct, now, existing.id)
+        .prepare("UPDATE members SET account_label = ?, notes = ?, updated_at = ? WHERE id = ?")
+        .bind(newAcct, newNotes, now, existing.id)
         .run();
     }
     return existing.id;
   }
   await db
     .prepare(
-      "INSERT INTO members (id, display_name, account_label, notes, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?)"
+      "INSERT INTO members (id, display_name, account_label, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
     )
-    .bind(slug, name, acct, now, now)
+    .bind(slug, name, acct, email, now, now)
     .run();
   return slug;
 }
@@ -228,6 +228,7 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
 
   const now = Math.floor(Date.now() / 1000);
   const memberName = String(payload.member_name ?? "").trim() || machineId;
+  const memberEmail = String(payload.member_email ?? "").trim().slice(0, 160);
   let accountLabel = String(payload.account_label ?? "").trim() || "default";
   const hostname = String(payload.hostname ?? "").trim();
   const osPlatform = String(payload.os_platform ?? "").trim();
@@ -246,8 +247,15 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
     if (accountLabel === "default" && existingMachine.account_label) {
       accountLabel = existingMachine.account_label;
     }
+    if (memberEmail) {
+      await env.DB.prepare(
+        "UPDATE members SET notes = ?, display_name = CASE WHEN ? != '' AND ? != ? THEN ? ELSE display_name END, updated_at = ? WHERE id = ?"
+      )
+        .bind(memberEmail, memberName, memberName, machineId, memberName, now, memberId)
+        .run();
+    }
   } else {
-    memberId = await ensureMember(env.DB, memberName, accountLabel);
+    memberId = await ensureMember(env.DB, memberName, accountLabel, memberEmail);
   }
 
   const stmts: D1PreparedStatement[] = [];
@@ -646,7 +654,7 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
         .bind(...detailParams, ...rollup.params)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        `SELECT mc.*, mb.display_name AS member_name
+        `SELECT mc.*, mb.display_name AS member_name, mb.notes AS member_email
          FROM machines mc JOIN members mb ON mb.id = mc.member_id
          ${accountLabel === "all" ? "" : "WHERE mc.account_label = ?"}
          ORDER BY mc.last_seen_at DESC`

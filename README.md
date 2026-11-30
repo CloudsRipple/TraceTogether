@@ -42,22 +42,40 @@ docker compose up -d --build
 
 ---
 
-## 二、己方机器接入采集端
+## 二、己方机器接入采集端（支持 Windows / macOS / Linux，独立于 Antigravity 之外运行）
 
-只需拷贝 `collector/` 目录（无需 `pip install`）：
+客户端完全使用 Python 3.9+ 标准库编写（零第三方依赖），作为**操作系统原生后台任务**运行（macOS `launchd` / Windows 任务计划程序无黑框静默运行 / Linux `systemd`），绝不塞入 Antigravity 内部作为 Skill 或插件。
+
+### 1. 一键生成分发给组员的免配置客户端压缩包 (`TraceTogether-Client.zip`)
+
+管理员在本地运行打包脚本，将面板地址与上报密钥预置进独立客户端压缩包（`dist/` 已在 `.gitignore` 中忽略，不会泄露密钥）：
 
 ```bash
-# 1. 本地试跑（查看 7 天热明细 + 7 天前冷汇总压缩效果，不上传）
-python3 collector/agent.py --dry-run
-
-# 2. 单次同步到你的 Worker 或自建服务器
-python3 collector/agent.py \
-  --server https://tracetogether.<你的子域>.workers.dev \
-  --token "换成一个强密码" \
-  --member "我自己" \
-  --account "family-group-1" \
-  --detail-days 7 \
-  --once
+python3 scripts/build_client_zip.py \
+  --server "https://tracetogether.<你的子域>.workers.dev" \
+  --token "你的上报密钥" \
+  --account "family-ultra"
 ```
 
-后台常驻同步：参考 `collector/config.example.json` 创建 `~/.tracetogether/config.json`，运行 `collector/install_launchd.sh`（macOS）或 `collector/install_systemd.sh`（Linux）。
+生成的 `dist/TraceTogether-Client.zip` 发给家庭组队友后，支持两种极简安装方式：
+- **人工双击图形向导**：Mac 双击 `双击安装-Mac.command`，Windows 解压后双击 `双击安装-Windows.bat`，在自动弹出的本地配置页填入**昵称**与**加入家庭组的 Google 邮箱**，点击按钮即自动完成首次同步与开机自启注册。
+- **丢给外部 AI 一键安装**：将压缩包交给 Claude Code / Codex / Cursor 等任意外部 AI 工具，让其按包内 `INSTALL_FOR_AI.md` 执行 `python3 agent.py --install --member "昵称" --email "邮箱"` 即可静默装好。
+
+### 2. 命令行手动试跑或单次同步
+
+```bash
+# 本地试跑（查看 7 天热明细 + 7 天前冷汇总压缩效果，不上传）
+python3 collector/agent.py --dry-run
+
+# 打开本地浏览器图形配置向导
+python3 collector/agent.py --gui
+
+# 命令行一键注册系统级后台服务并完成首次同步
+python3 collector/agent.py \
+  --install \
+  --server "https://tracetogether.<你的子域>.workers.dev" \
+  --token "换成一个强密码" \
+  --member "我自己" \
+  --email "me@gmail.com" \
+  --account "family-ultra"
+```

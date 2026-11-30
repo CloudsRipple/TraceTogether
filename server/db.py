@@ -218,29 +218,37 @@ class TraceDB:
         conn: sqlite3.Connection,
         member_name: str,
         account_label: str = "default",
+        member_email: str = "",
     ) -> str:
         name = member_name.strip() or "unknown"
         acct = account_label.strip() or "default"
+        email = member_email.strip()[:160]
         existing = conn.execute(
-            "SELECT id, account_label FROM members WHERE lower(display_name) = lower(?) OR id = ?",
+            "SELECT id, account_label, notes FROM members WHERE lower(display_name) = lower(?) OR id = ?",
             (name, slugify_member_id(name)),
         ).fetchone()
         now = int(time.time())
         if existing:
             mid = str(existing["id"])
-            if acct != "default" and existing["account_label"] in ("", "default"):
+            new_acct = (
+                acct
+                if (acct != "default" and existing["account_label"] in ("", "default"))
+                else existing["account_label"]
+            )
+            new_notes = email if email else existing["notes"]
+            if new_acct != existing["account_label"] or new_notes != existing["notes"]:
                 conn.execute(
-                    "UPDATE members SET account_label = ?, updated_at = ? WHERE id = ?",
-                    (acct, now, mid),
+                    "UPDATE members SET account_label = ?, notes = ?, updated_at = ? WHERE id = ?",
+                    (new_acct, new_notes, now, mid),
                 )
             return mid
         mid = slugify_member_id(name)
         conn.execute(
             """
             INSERT INTO members (id, display_name, account_label, notes, created_at, updated_at)
-            VALUES (?, ?, ?, '', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (mid, name, acct, now, now),
+            (mid, name, acct, email, now, now),
         )
         return mid
 
@@ -606,6 +614,7 @@ class TraceDB:
         now = int(time.time())
         machine_id = str(payload.get("machine_id", "")).strip()
         member_name = str(payload.get("member_name", "")).strip() or machine_id
+        member_email = str(payload.get("member_email", "")).strip()[:160]
         account_label = str(payload.get("account_label", "")).strip() or "default"
         hostname = str(payload.get("hostname", "")).strip()
         os_platform = str(payload.get("os_platform", "")).strip()
@@ -627,8 +636,13 @@ class TraceDB:
                 member_id = str(existing_machine["member_id"])
                 if account_label == "default" and existing_machine["account_label"]:
                     account_label = str(existing_machine["account_label"])
+                if member_email:
+                    conn.execute(
+                        "UPDATE members SET notes = ?, display_name = CASE WHEN ? != '' AND ? != ? THEN ? ELSE display_name END, updated_at = ? WHERE id = ?",
+                        (member_email, member_name, member_name, machine_id, member_name, now, member_id),
+                    )
             else:
-                member_id = self.ensure_member(conn, member_name, account_label)
+                member_id = self.ensure_member(conn, member_name, account_label, member_email)
 
             conn.execute(
                 """
@@ -1157,7 +1171,7 @@ class TraceDB:
                 dict(r)
                 for r in conn.execute(
                     f"""
-                    SELECT mc.*, mb.display_name AS member_name
+                    SELECT mc.*, mb.display_name AS member_name, mb.notes AS member_email
                     FROM machines mc
                     JOIN members mb ON mb.id = mc.member_id
                     {mac_where}
