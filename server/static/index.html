@@ -718,6 +718,7 @@
       document.querySelectorAll("#mainTabs .tab").forEach(b => b.classList.toggle("active", b.dataset.view === v));
       document.querySelectorAll(".view").forEach(s => s.classList.toggle("active", s.id === `view-${v}`));
       if (v === "overview" && state.lastTrends) requestAnimationFrame(() => renderTrends(state.lastTrends));
+      if (v === "logs") loadLogs();
     }
 
     function rangeParams() {
@@ -749,7 +750,7 @@
       return res.json();
     }
 
-    async function loadAll() {
+    async function loadAll(force = false) {
       if (location.protocol === "file:") {
         const bar = $("alertBar");
         bar.className = "alert-bar warn show";
@@ -758,12 +759,15 @@
         return;
       }
       try {
-        const q = rangeParams().toString();
+        const qp = rangeParams();
+        if (force) qp.set("nocache", "1");
+        const q = qp.toString();
+        const nc = force ? "&nocache=1" : "";
         const [health, overview, trends, recon] = await Promise.all([
           fetch("/api/health").then(r => r.json()),
           api(`/api/dashboard/overview?${q}`),
           api(`/api/dashboard/trends?${q}`),
-          api(`/api/reconciliation?account_label=${encodeURIComponent(state.accountLabel)}`),
+          api(`/api/reconciliation?account_label=${encodeURIComponent(state.accountLabel)}${nc}`),
         ]);
         if (health.admin_auth_required) $("btnAuth").style.display = "inline-flex";
         state.lastOverview = overview;
@@ -771,7 +775,7 @@
         renderOverview(overview, recon);
         renderReconciliation(recon);
         renderTrends(trends);
-        await loadLogs();
+        if (state.view === "logs") await loadLogs(force);
       } catch (e) {
         const bar = $("alertBar");
         bar.className = "alert-bar danger show";
@@ -825,7 +829,7 @@
 
       // Dual 5h / Total cards (both show Tokens + equivalent USD prominently)
       const setWin = (p, w) => {
-        $(`${p}Reqs`).textContent = `${Number(w.request_count || 0).toLocaleString()} 次`;
+        $(`${p}Reqs`).textContent = `${Number(w.total_requests ?? w.request_count ?? 0).toLocaleString()} 次`;
         $(`${p}Cost`).textContent = `≈ $${Number(w.total_cost_usd || 0).toFixed(2)}`;
         $(`${p}Total`).textContent = fmtNum(w.real_total_tokens);
         $(`${p}G`).textContent = fmtNum(w.gemini_tokens);
@@ -1055,8 +1059,9 @@
       });
     }
 
-    async function loadLogs() {
+    async function loadLogs(force = false) {
       const q = rangeParams();
+      if (force) q.set("nocache", "1");
       q.set("page", String(state.page));
       q.set("page_size", String(state.pageSize));
       const m = $("logMemberFilter").value;
@@ -1107,7 +1112,7 @@
     // Event bindings
     document.querySelectorAll("#mainTabs .tab").forEach(b => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("btnTheme").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
-    $("btnRefresh").addEventListener("click", () => { loadAll(); showToast("已刷新"); });
+    $("btnRefresh").addEventListener("click", () => { loadAll(true); showToast("已刷新"); });
     $("accountSelect").addEventListener("change", (e) => { state.accountLabel = e.target.value; state.page = 1; loadAll(); });
 
     document.querySelectorAll("#rangePills .seg-btn").forEach(b => {
@@ -1240,7 +1245,7 @@
 
     applyTheme(state.theme);
     loadAll();
-    setInterval(() => { if (!document.hidden && location.protocol !== "file:") loadAll(); }, 60000);
+    setInterval(() => { if (!document.hidden && location.protocol !== "file:") loadAll(); }, 180000);
   </script>
 </body>
 </html>

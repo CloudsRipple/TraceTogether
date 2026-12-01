@@ -512,15 +512,119 @@ function buildRollupCte(
   };
 }
 
-async function windowSnapshot(
+// Lightweight isolate-level response & metadata cache to keep D1 rowsRead well within free tier
+const RESPONSE_CACHE_TTL_MS = 90_000;
+const MEM_CACHE = new Map<string, { body: string; status: number; expiresAt: number }>();
+let ROLLUP_EXISTENCE_CACHE: { hasRows: boolean; expiresAt: number } | null = null;
+
+function clearResponseCache(): void {
+  MEM_CACHE.clear();
+  ROLLUP_EXISTENCE_CACHE = null;
+}
+
+async function hasDailyRollups(db: D1Database): Promise<boolean> {
+  const now = Date.now();
+  if (ROLLUP_EXISTENCE_CACHE && ROLLUP_EXISTENCE_CACHE.expiresAt > now) {
+    return ROLLUP_EXISTENCE_CACHE.hasRows;
+  }
+  const row = await db.prepare("SELECT 1 AS ok FROM daily_rollups LIMIT 1").first<{ ok: number }>();
+  const hasRows = Boolean(row);
+  ROLLUP_EXISTENCE_CACHE = { hasRows, expiresAt: now + 300_000 };
+  return hasRows;
+}
+
+async function cachedJsonGet(
+  request: Request,
+  env: Env,
+  ttlSec: number,
+  compute: () => Promise<Response>
+): Promise<Response> {
+  const url = new URL(request.url);
+  const bypass = url.searchParams.get("nocache") === "1" || Boolean(env.TRACETOGETHER_ADMIN_TOKEN);
+  url.searchParams.delete("nocache");
+  const cacheKey = url.pathname + url.search;
+  const now = Date.now();
+
+  if (!bypass) {
+    const hit = MEM_CACHE.get(cacheKey);
+    if (hit && hit.expiresAt > now) {
+      return new Response(hit.body, {
+        status: hit.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+          "X-TT-Cache": "HIT-MEM",
+        },
+      });
+    }
+    try {
+      const edgeCache = (caches as unknown as { default?: Cache }).default;
+      if (edgeCache) {
+        const edgeHit = await edgeCache.match(new Request(url.toString(), { method: "GET" }));
+        if (edgeHit) {
+          const text = await edgeHit.text();
+          MEM_CACHE.set(cacheKey, { body: text, status: edgeHit.status, expiresAt: now + ttlSec * 1000 });
+          return new Response(text, {
+            status: edgeHit.status,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+              "X-TT-Cache": "HIT-EDGE",
+            },
+          });
+        }
+      }
+    } catch {
+      // Ignore edge cache errors on workers.dev or local miniflare
+    }
+  }
+
+  const res = await compute();
+  if (res.status === 200) {
+    const body = await res.text();
+    if (!bypass) {
+      if (MEM_CACHE.size > 120) MEM_CACHE.clear();
+      MEM_CACHE.set(cacheKey, { body, status: 200, expiresAt: now + ttlSec * 1000 });
+      try {
+        const edgeCache = (caches as unknown as { default?: Cache }).default;
+        if (edgeCache) {
+          await edgeCache.put(
+            new Request(url.toString(), { method: "GET" }),
+            new Response(body, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+              },
+            })
+          );
+        }
+      } catch {
+        // Ignore edge cache put errors
+      }
+    }
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": bypass ? "no-store" : `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+        "X-TT-Cache": bypass ? "BYPASS" : "MISS",
+      },
+    });
+  }
+  return res;
+}
+
+async function windowSnapshots(
   db: D1Database,
-  hours: number,
   appType: string,
   accountLabel: string
-): Promise<Record<string, unknown>> {
-  const since = Math.floor(Date.now() / 1000) - hours * 3600;
+): Promise<{ w5: Record<string, unknown>; w7: Record<string, unknown> }> {
+  const now = Math.floor(Date.now() / 1000);
+  const since5h = now - 5 * 3600;
+  const since7d = now - 7 * 24 * 3600;
   const clauses = ["created_at >= ?"];
-  const params: unknown[] = [since];
+  const params: unknown[] = [since7d];
   if (appType !== "all") {
     clauses.push("app_type = ?");
     params.push(appType);
@@ -532,28 +636,49 @@ async function windowSnapshot(
   const row = await db
     .prepare(
       `SELECT
-        COUNT(*) AS total_requests,
-        COALESCE(SUM(real_total_tokens), 0) AS real_total_tokens,
-        COALESCE(SUM(total_cost_usd), 0.0) AS total_cost_usd,
-        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN 1 ELSE 0 END), 0) AS gemini_requests,
-        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS gemini_tokens,
-        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN 1 ELSE 0 END), 0) AS third_party_requests,
-        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS third_party_tokens,
-        MAX(created_at) AS last_active_at
+        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS r5_total_requests,
+        COALESCE(SUM(CASE WHEN created_at >= ? THEN real_total_tokens ELSE 0 END), 0) AS r5_real_total_tokens,
+        COALESCE(SUM(CASE WHEN created_at >= ? THEN total_cost_usd ELSE 0.0 END), 0.0) AS r5_total_cost_usd,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'gemini' THEN 1 ELSE 0 END), 0) AS r5_gemini_requests,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS r5_gemini_tokens,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'claude_gpt_3p' THEN 1 ELSE 0 END), 0) AS r5_third_party_requests,
+        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS r5_third_party_tokens,
+        MAX(CASE WHEN created_at >= ? THEN created_at ELSE NULL END) AS r5_last_active_at,
+        COUNT(*) AS r7_total_requests,
+        COALESCE(SUM(real_total_tokens), 0) AS r7_real_total_tokens,
+        COALESCE(SUM(total_cost_usd), 0.0) AS r7_total_cost_usd,
+        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN 1 ELSE 0 END), 0) AS r7_gemini_requests,
+        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS r7_gemini_tokens,
+        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN 1 ELSE 0 END), 0) AS r7_third_party_requests,
+        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS r7_third_party_tokens,
+        MAX(created_at) AS r7_last_active_at
       FROM request_logs WHERE ${clauses.join(" AND ")}`
     )
-    .bind(...params)
+    .bind(since5h, since5h, since5h, since5h, since5h, since5h, since5h, since5h, ...params)
     .first<Record<string, number | null>>();
   return {
-    hours,
-    total_requests: Number(row?.total_requests || 0),
-    real_total_tokens: Number(row?.real_total_tokens || 0),
-    total_cost_usd: Math.round(Number(row?.total_cost_usd || 0) * 10000) / 10000,
-    gemini_requests: Number(row?.gemini_requests || 0),
-    gemini_tokens: Number(row?.gemini_tokens || 0),
-    third_party_requests: Number(row?.third_party_requests || 0),
-    third_party_tokens: Number(row?.third_party_tokens || 0),
-    last_active_at: row?.last_active_at ?? null,
+    w5: {
+      hours: 5,
+      total_requests: Number(row?.r5_total_requests || 0),
+      real_total_tokens: Number(row?.r5_real_total_tokens || 0),
+      total_cost_usd: Math.round(Number(row?.r5_total_cost_usd || 0) * 10000) / 10000,
+      gemini_requests: Number(row?.r5_gemini_requests || 0),
+      gemini_tokens: Number(row?.r5_gemini_tokens || 0),
+      third_party_requests: Number(row?.r5_third_party_requests || 0),
+      third_party_tokens: Number(row?.r5_third_party_tokens || 0),
+      last_active_at: row?.r5_last_active_at ?? null,
+    },
+    w7: {
+      hours: 168,
+      total_requests: Number(row?.r7_total_requests || 0),
+      real_total_tokens: Number(row?.r7_real_total_tokens || 0),
+      total_cost_usd: Math.round(Number(row?.r7_total_cost_usd || 0) * 10000) / 10000,
+      gemini_requests: Number(row?.r7_gemini_requests || 0),
+      gemini_tokens: Number(row?.r7_gemini_tokens || 0),
+      third_party_requests: Number(row?.r7_third_party_requests || 0),
+      third_party_tokens: Number(row?.r7_third_party_tokens || 0),
+      last_active_at: row?.r7_last_active_at ?? null,
+    },
   };
 }
 
@@ -568,7 +693,10 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
     url.searchParams.get("start_ts"),
     url.searchParams.get("end_ts")
   );
-  const rollup = buildRollupCte(appType, accountLabel, startDate, offsetSec);
+  const hasRollups = await hasDailyRollups(env.DB);
+  const rollup = hasRollups
+    ? buildRollupCte(appType, accountLabel, startDate, offsetSec)
+    : null;
 
   const detailClauses = ["created_at >= ?", "created_at <= ?"];
   const detailParams: unknown[] = [sTs, eTs];
@@ -588,21 +716,43 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
       : "WHERE m.account_label = ? OR EXISTS (SELECT 1 FROM machines mc WHERE mc.member_id = m.id AND mc.account_label = ?) OR EXISTS (SELECT 1 FROM combined c2 WHERE c2.member_id = m.id)";
   const memberExtra = accountLabel === "all" ? [] : [accountLabel, accountLabel];
 
-  const [w5, w7, membersRes, modelsRes, tiersRes, machinesRes, appsRes, acctsRes] =
+  const memberCombinedSql = rollup
+    ? `SELECT member_id, machine_id, model, model_group, 1 AS request_count,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+              real_total_tokens, total_cost_usd, created_at
+       FROM request_logs WHERE ${detailWhere}
+       UNION ALL
+       SELECT member_id, machine_id, model, model_group, request_count,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+              real_total_tokens, total_cost_usd, CAST(strftime('%s', date) AS INTEGER) AS created_at
+       FROM (${rollup.sql})`
+    : `SELECT member_id, machine_id, model, model_group, 1 AS request_count,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+              real_total_tokens, total_cost_usd, created_at
+       FROM request_logs WHERE ${detailWhere}`;
+  const memberBind = rollup ? [...detailParams, ...rollup.params, ...memberExtra] : [...detailParams, ...memberExtra];
+
+  const modelCombinedSql = rollup
+    ? `SELECT model, canonical_model, display_model, price_tier, model_group,
+              1 AS request_count, real_total_tokens, total_cost_usd
+       FROM request_logs WHERE ${detailWhere}
+       UNION ALL
+       SELECT model, canonical_model, display_model, price_tier, model_group,
+              request_count, real_total_tokens, total_cost_usd
+       FROM (${rollup.sql})`
+    : `SELECT model, canonical_model, display_model, price_tier, model_group,
+              1 AS request_count, real_total_tokens, total_cost_usd
+       FROM request_logs WHERE ${detailWhere}`;
+  const modelBind = rollup ? [...detailParams, ...rollup.params] : [...detailParams];
+
+  const knownApps = ["agy", "claude", "codex", "gemini", "opencode"];
+
+  const [{ w5, w7 }, membersRes, modelsRes, machinesRes, appsRes, acctsRes] =
     await Promise.all([
-      windowSnapshot(env.DB, 5, appType, accountLabel),
-      windowSnapshot(env.DB, 7 * 24, appType, accountLabel),
+      windowSnapshots(env.DB, appType, accountLabel),
       env.DB.prepare(
         `WITH combined AS (
-          SELECT member_id, machine_id, model, model_group, 1 AS request_count,
-                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                 real_total_tokens, total_cost_usd, created_at
-          FROM request_logs WHERE ${detailWhere}
-          UNION ALL
-          SELECT member_id, machine_id, model, model_group, request_count,
-                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                 real_total_tokens, total_cost_usd, CAST(strftime('%s', date) AS INTEGER) AS created_at
-          FROM (${rollup.sql})
+          ${memberCombinedSql}
         )
         SELECT m.id AS member_id, m.display_name, m.account_label, m.notes,
                COALESCE(SUM(c.request_count), 0) AS total_requests,
@@ -621,17 +771,11 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
         GROUP BY m.id
         ORDER BY real_total_tokens DESC, m.display_name ASC`
       )
-        .bind(...detailParams, ...rollup.params, ...memberExtra)
+        .bind(...memberBind)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
         `WITH combined AS (
-          SELECT model, canonical_model, display_model, price_tier, model_group,
-                 1 AS request_count, real_total_tokens, total_cost_usd
-          FROM request_logs WHERE ${detailWhere}
-          UNION ALL
-          SELECT model, canonical_model, display_model, price_tier, model_group,
-                 request_count, real_total_tokens, total_cost_usd
-          FROM (${rollup.sql})
+          ${modelCombinedSql}
         )
         SELECT canonical_model AS model, display_model, price_tier, model_group,
                SUM(request_count) AS request_count,
@@ -640,28 +784,9 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
                GROUP_CONCAT(DISTINCT model) AS raw_variants
         FROM combined
         GROUP BY canonical_model, display_model, price_tier, model_group
-        ORDER BY total_cost_usd DESC, real_total_tokens DESC
-        LIMIT 20`
-      )
-        .bind(...detailParams, ...rollup.params)
-        .all<Record<string, unknown>>(),
-      env.DB.prepare(
-        `WITH combined AS (
-          SELECT price_tier, model_group, 1 AS request_count, real_total_tokens, total_cost_usd
-          FROM request_logs WHERE ${detailWhere}
-          UNION ALL
-          SELECT price_tier, model_group, request_count, real_total_tokens, total_cost_usd
-          FROM (${rollup.sql})
-        )
-        SELECT price_tier, model_group,
-               SUM(request_count) AS request_count,
-               SUM(real_total_tokens) AS real_total_tokens,
-               ROUND(SUM(total_cost_usd), 4) AS total_cost_usd
-        FROM combined
-        GROUP BY price_tier, model_group
         ORDER BY total_cost_usd DESC, real_total_tokens DESC`
       )
-        .bind(...detailParams, ...rollup.params)
+        .bind(...modelBind)
         .all<Record<string, unknown>>(),
       env.DB.prepare(
         `SELECT mc.*, mb.display_name AS member_name, mb.notes AS member_email
@@ -672,8 +797,12 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
         .bind(...(accountLabel === "all" ? [] : [accountLabel]))
         .all<Record<string, unknown>>(),
       env.DB.prepare(
-        "SELECT DISTINCT app_type FROM request_logs UNION SELECT DISTINCT app_type FROM daily_rollups ORDER BY 1"
-      ).all<{ app_type: string }>(),
+        knownApps
+          .map(() => "SELECT ? AS app_type WHERE EXISTS (SELECT 1 FROM request_logs WHERE app_type = ? LIMIT 1)")
+          .join(" UNION ALL ")
+      )
+        .bind(...knownApps.flatMap((a) => [a, a]))
+        .all<{ app_type: string }>(),
       env.DB.prepare(
         `SELECT DISTINCT account_label FROM machines WHERE account_label != ''
          UNION SELECT DISTINCT account_label FROM members WHERE account_label != ''
@@ -681,6 +810,31 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
          ORDER BY 1`
       ).all<{ account_label: string }>(),
     ]);
+
+  const allModels = modelsRes.results || [];
+  const tierMap = new Map<
+    string,
+    { price_tier: string; model_group: string; request_count: number; real_total_tokens: number; total_cost_usd: number }
+  >();
+  for (const m of allModels) {
+    const pt = String(m.price_tier || "");
+    const mg = String(m.model_group || "");
+    const key = `${pt}||${mg}`;
+    const cur = tierMap.get(key) || {
+      price_tier: pt,
+      model_group: mg,
+      request_count: 0,
+      real_total_tokens: 0,
+      total_cost_usd: 0,
+    };
+    cur.request_count += Number(m.request_count || 0);
+    cur.real_total_tokens += Number(m.real_total_tokens || 0);
+    cur.total_cost_usd += Number(m.total_cost_usd || 0);
+    tierMap.set(key, cur);
+  }
+  const priceTiers = Array.from(tierMap.values())
+    .map((t) => ({ ...t, total_cost_usd: Math.round(t.total_cost_usd * 10000) / 10000 }))
+    .sort((a, b) => b.total_cost_usd - a.total_cost_usd || b.real_total_tokens - a.real_total_tokens);
 
   const members = membersRes.results || [];
   const grandTokens = members.reduce((a, r) => a + Number(r.real_total_tokens || 0), 0);
@@ -732,8 +886,8 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
       machine_count: machines.length,
     },
     members,
-    models: modelsRes.results || [],
-    price_tiers: tiersRes.results || [],
+    models: allModels.slice(0, 20),
+    price_tiers: priceTiers,
     machines,
   });
 }
@@ -781,27 +935,45 @@ async function handleTrends(url: URL, env: Env): Promise<Response> {
       .all<Record<string, unknown>>();
     rows = res.results || [];
   } else {
-    const rollup = buildRollupCte(appType, accountLabel, startDate, offsetSec);
-    const res = await env.DB.prepare(
-      `WITH combined AS (
-        SELECT ${dateExpr("l.created_at", offsetSec)} AS bucket,
-               l.member_id, 1 AS request_count, l.real_total_tokens, l.total_cost_usd
-        FROM request_logs l WHERE ${whereSql}
-        UNION ALL
-        SELECT date AS bucket, member_id, request_count, real_total_tokens, total_cost_usd
-        FROM (${rollup.sql})
+    const hasRollups = await hasDailyRollups(env.DB);
+    if (hasRollups) {
+      const rollup = buildRollupCte(appType, accountLabel, startDate, offsetSec);
+      const res = await env.DB.prepare(
+        `WITH combined AS (
+          SELECT ${dateExpr("l.created_at", offsetSec)} AS bucket,
+                 l.member_id, 1 AS request_count, l.real_total_tokens, l.total_cost_usd
+          FROM request_logs l WHERE ${whereSql}
+          UNION ALL
+          SELECT date AS bucket, member_id, request_count, real_total_tokens, total_cost_usd
+          FROM (${rollup.sql})
+        )
+        SELECT c.bucket, c.member_id, m.display_name,
+               SUM(c.request_count) AS request_count,
+               SUM(c.real_total_tokens) AS real_total_tokens,
+               SUM(c.total_cost_usd) AS total_cost_usd
+        FROM combined c JOIN members m ON m.id = c.member_id
+        GROUP BY c.bucket, c.member_id
+        ORDER BY c.bucket ASC`
       )
-      SELECT c.bucket, c.member_id, m.display_name,
-             SUM(c.request_count) AS request_count,
-             SUM(c.real_total_tokens) AS real_total_tokens,
-             SUM(c.total_cost_usd) AS total_cost_usd
-      FROM combined c JOIN members m ON m.id = c.member_id
-      GROUP BY c.bucket, c.member_id
-      ORDER BY c.bucket ASC`
-    )
-      .bind(...params, ...rollup.params)
-      .all<Record<string, unknown>>();
-    rows = res.results || [];
+        .bind(...params, ...rollup.params)
+        .all<Record<string, unknown>>();
+      rows = res.results || [];
+    } else {
+      const res = await env.DB.prepare(
+        `SELECT ${dateExpr("l.created_at", offsetSec)} AS bucket,
+                l.member_id, m.display_name,
+                COUNT(*) AS request_count,
+                SUM(l.real_total_tokens) AS real_total_tokens,
+                SUM(l.total_cost_usd) AS total_cost_usd
+         FROM request_logs l JOIN members m ON m.id = l.member_id
+         WHERE ${whereSql}
+         GROUP BY bucket, l.member_id
+         ORDER BY bucket ASC`
+      )
+        .bind(...params)
+        .all<Record<string, unknown>>();
+      rows = res.results || [];
+    }
   }
 
   const buckets = Array.from(new Set(rows.map((r) => String(r.bucket)))).sort();
@@ -1177,19 +1349,21 @@ export default {
     if (adminErr) return adminErr;
 
     if (pathname === "/api/catalog" && method === "GET") {
-      return jsonRes({ models: Object.values(CANONICAL_CATALOG) });
+      return cachedJsonGet(request, env, 3600, async () =>
+        jsonRes({ models: Object.values(CANONICAL_CATALOG) })
+      );
     }
     if (pathname === "/api/dashboard/overview" && method === "GET") {
-      return handleOverview(url, env);
+      return cachedJsonGet(request, env, 90, () => handleOverview(url, env));
     }
     if (pathname === "/api/dashboard/trends" && method === "GET") {
-      return handleTrends(url, env);
+      return cachedJsonGet(request, env, 90, () => handleTrends(url, env));
     }
     if (pathname === "/api/dashboard/logs" && method === "GET") {
-      return handleLogs(url, env);
+      return cachedJsonGet(request, env, 90, () => handleLogs(url, env));
     }
     if (pathname === "/api/reconciliation" && method === "GET") {
-      return handleReconciliation(url, env);
+      return cachedJsonGet(request, env, 90, () => handleReconciliation(url, env));
     }
 
     if (pathname === "/api/checkpoints" && method === "POST") {
@@ -1208,6 +1382,7 @@ export default {
       )
         .bind(acct, bucket, Math.round(pct * 100) / 100, obs, note, now)
         .first<Record<string, unknown>>();
+      clearResponseCache();
       return jsonRes(res || { ok: true });
     }
 
@@ -1216,26 +1391,29 @@ export default {
       const id = Number(cpMatch[1]);
       const r = await env.DB.prepare("DELETE FROM quota_checkpoints WHERE id = ?").bind(id).run();
       if (!r.meta.changes) return jsonRes({ detail: "Checkpoint not found" }, 404);
+      clearResponseCache();
       return jsonRes({ deleted: true, id });
     }
 
     if (pathname === "/api/members" && method === "GET") {
-      const [mRes, macRes] = await Promise.all([
-        env.DB.prepare("SELECT * FROM members ORDER BY display_name ASC").all<Record<string, unknown>>(),
-        env.DB.prepare("SELECT * FROM machines ORDER BY last_seen_at DESC").all<Record<string, unknown>>(),
-      ]);
-      const byM = new Map<string, Record<string, unknown>[]>();
-      for (const mac of macRes.results || []) {
-        const mid = String(mac.member_id);
-        const list = byM.get(mid) || [];
-        list.push(mac);
-        byM.set(mid, list);
-      }
-      const members = (mRes.results || []).map((m) => ({
-        ...m,
-        machines: byM.get(String(m.id)) || [],
-      }));
-      return jsonRes({ members });
+      return cachedJsonGet(request, env, 90, async () => {
+        const [mRes, macRes] = await Promise.all([
+          env.DB.prepare("SELECT * FROM members ORDER BY display_name ASC").all<Record<string, unknown>>(),
+          env.DB.prepare("SELECT * FROM machines ORDER BY last_seen_at DESC").all<Record<string, unknown>>(),
+        ]);
+        const byM = new Map<string, Record<string, unknown>[]>();
+        for (const mac of macRes.results || []) {
+          const mid = String(mac.member_id);
+          const list = byM.get(mid) || [];
+          list.push(mac);
+          byM.set(mid, list);
+        }
+        const members = (mRes.results || []).map((m) => ({
+          ...m,
+          machines: byM.get(String(m.id)) || [],
+        }));
+        return jsonRes({ members });
+      });
     }
 
     if (pathname === "/api/members" && method === "POST") {
@@ -1258,6 +1436,7 @@ export default {
       )
         .bind(mid, displayName, acct, notes, now, now)
         .first<Record<string, unknown>>();
+      clearResponseCache();
       return jsonRes(row || { id: mid });
     }
 
@@ -1292,6 +1471,7 @@ export default {
           machineId
         ),
       ]);
+      clearResponseCache();
       return jsonRes({ reassigned: true, machine_id: machineId });
     }
 
