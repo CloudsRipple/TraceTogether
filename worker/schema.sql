@@ -103,3 +103,31 @@ CREATE TABLE IF NOT EXISTS quota_checkpoints (
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_acct_bucket_time
     ON quota_checkpoints(account_label, bucket, observed_at ASC);
+
+CREATE TABLE IF NOT EXISTS hourly_stats (
+    hour_ts INTEGER NOT NULL,
+    app_type TEXT NOT NULL,
+    account_label TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    canonical_model TEXT NOT NULL,
+    display_model TEXT NOT NULL,
+    price_tier TEXT NOT NULL,
+    model_group TEXT NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    real_total_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_usd REAL NOT NULL DEFAULT 0.0,
+    last_active_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour_ts, app_type, account_label, member_id, canonical_model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hourly_app_hour ON hourly_stats(app_type, hour_ts);
+
+CREATE TABLE IF NOT EXISTS response_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);

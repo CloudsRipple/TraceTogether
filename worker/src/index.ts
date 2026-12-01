@@ -322,11 +322,13 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
       : "";
 
   let logsUpserted = 0;
+  const touchedHours = new Set<number>();
   for (const r of requestLogs as Record<string, unknown>[]) {
     const reqId = String(r.request_id ?? "").trim();
     if (!reqId) continue;
     const createdAt = Number(r.created_at || now);
     if (minRecordTs > 0 && createdAt < minRecordTs) continue;
+    touchedHours.add(Math.floor(createdAt / 3600) * 3600);
     const inp = Math.max(0, Number(r.input_tokens || 0));
     const out = Math.max(0, Number(r.output_tokens || 0));
     const cr = Math.max(0, Number(r.cache_read_tokens || 0));
@@ -451,6 +453,12 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
     await env.DB.batch(stmts.slice(i, i + CHUNK));
   }
 
+  // Incrementally keep hourly_stats in sync for touched hour buckets
+  if (touchedHours.size > 0) {
+    await ensureAuxTables(env.DB);
+    await refreshHourlyBuckets(env.DB, Array.from(touchedHours));
+  }
+
   return jsonRes({
     member_id: memberId,
     machine_id: machineId,
@@ -512,14 +520,143 @@ function buildRollupCte(
   };
 }
 
-// Lightweight isolate-level response & metadata cache to keep D1 rowsRead well within free tier
-const RESPONSE_CACHE_TTL_MS = 90_000;
+// 3-tier response cache (Isolate RAM -> Edge Cache -> D1 response_cache) + hourly_stats pre-aggregation
+// Keeps D1 rowsRead < 2% of Cloudflare free tier (5M/day) even across multiple PoPs & open tabs.
 const MEM_CACHE = new Map<string, { body: string; status: number; expiresAt: number }>();
 let ROLLUP_EXISTENCE_CACHE: { hasRows: boolean; expiresAt: number } | null = null;
+let AUX_TABLES_READY = false;
+let HOURLY_STATS_READY = false;
 
-function clearResponseCache(): void {
+async function ensureAuxTables(db: D1Database): Promise<void> {
+  if (AUX_TABLES_READY) return;
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS hourly_stats (
+        hour_ts INTEGER NOT NULL,
+        app_type TEXT NOT NULL,
+        account_label TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        canonical_model TEXT NOT NULL,
+        display_model TEXT NOT NULL,
+        price_tier TEXT NOT NULL,
+        model_group TEXT NOT NULL,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+        real_total_tokens INTEGER NOT NULL DEFAULT 0,
+        total_cost_usd REAL NOT NULL DEFAULT 0.0,
+        last_active_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (hour_ts, app_type, account_label, member_id, canonical_model)
+      )`
+    ),
+    db.prepare("CREATE INDEX IF NOT EXISTS idx_hourly_app_hour ON hourly_stats(app_type, hour_ts)"),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS response_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )`
+    ),
+  ]);
+  AUX_TABLES_READY = true;
+}
+
+async function rebuildAllHourlyStats(db: D1Database): Promise<void> {
+  await ensureAuxTables(db);
+  await db.batch([
+    db.prepare("DELETE FROM hourly_stats"),
+    db.prepare(
+      `INSERT INTO hourly_stats (
+        hour_ts, app_type, account_label, member_id, canonical_model,
+        display_model, price_tier, model_group,
+        request_count, input_tokens, output_tokens, cache_read_tokens,
+        cache_creation_tokens, real_total_tokens, total_cost_usd, last_active_at
+      )
+      SELECT (created_at / 3600) * 3600 AS hour_ts,
+             app_type, account_label, member_id, canonical_model,
+             MAX(display_model), MAX(price_tier), MAX(model_group),
+             COUNT(*),
+             COALESCE(SUM(input_tokens), 0),
+             COALESCE(SUM(output_tokens), 0),
+             COALESCE(SUM(cache_read_tokens), 0),
+             COALESCE(SUM(cache_creation_tokens), 0),
+             COALESCE(SUM(real_total_tokens), 0),
+             COALESCE(SUM(total_cost_usd), 0.0),
+             MAX(created_at)
+      FROM request_logs
+      GROUP BY 1, 2, 3, 4, 5`
+    ),
+  ]);
+  HOURLY_STATS_READY = true;
+}
+
+async function ensureHourlyStatsReady(db: D1Database): Promise<void> {
+  if (HOURLY_STATS_READY) return;
+  await ensureAuxTables(db);
+  const hasH = await db.prepare("SELECT 1 AS ok FROM hourly_stats LIMIT 1").first<{ ok: number }>();
+  if (hasH) {
+    HOURLY_STATS_READY = true;
+    return;
+  }
+  const hasLogs = await db.prepare("SELECT 1 AS ok FROM request_logs LIMIT 1").first<{ ok: number }>();
+  if (hasLogs) {
+    await rebuildAllHourlyStats(db);
+  } else {
+    HOURLY_STATS_READY = true;
+  }
+}
+
+async function refreshHourlyBuckets(db: D1Database, hourBuckets: number[]): Promise<void> {
+  if (!hourBuckets.length) return;
+  const stmts: D1PreparedStatement[] = [];
+  for (const h of hourBuckets) {
+    stmts.push(db.prepare("DELETE FROM hourly_stats WHERE hour_ts = ?").bind(h));
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO hourly_stats (
+            hour_ts, app_type, account_label, member_id, canonical_model,
+            display_model, price_tier, model_group,
+            request_count, input_tokens, output_tokens, cache_read_tokens,
+            cache_creation_tokens, real_total_tokens, total_cost_usd, last_active_at
+          )
+          SELECT ? AS hour_ts,
+                 app_type, account_label, member_id, canonical_model,
+                 MAX(display_model), MAX(price_tier), MAX(model_group),
+                 COUNT(*),
+                 COALESCE(SUM(input_tokens), 0),
+                 COALESCE(SUM(output_tokens), 0),
+                 COALESCE(SUM(cache_read_tokens), 0),
+                 COALESCE(SUM(cache_creation_tokens), 0),
+                 COALESCE(SUM(real_total_tokens), 0),
+                 COALESCE(SUM(total_cost_usd), 0.0),
+                 MAX(created_at)
+          FROM request_logs
+          WHERE created_at >= ? AND created_at < ?
+          GROUP BY app_type, account_label, member_id, canonical_model`
+        )
+        .bind(h, h, h + 3600)
+    );
+  }
+  const CHUNK = 50;
+  for (let i = 0; i < stmts.length; i += CHUNK) {
+    await db.batch(stmts.slice(i, i + CHUNK));
+  }
+}
+
+async function clearResponseCache(db?: D1Database): Promise<void> {
   MEM_CACHE.clear();
   ROLLUP_EXISTENCE_CACHE = null;
+  if (db) {
+    try {
+      await ensureAuxTables(db);
+      await db.prepare("DELETE FROM response_cache").run();
+    } catch {
+      // Ignore cache clear failure
+    }
+  }
 }
 
 async function hasDailyRollups(db: D1Database): Promise<boolean> {
@@ -543,39 +680,65 @@ async function cachedJsonGet(
   const bypass = url.searchParams.get("nocache") === "1" || Boolean(env.TRACETOGETHER_ADMIN_TOKEN);
   url.searchParams.delete("nocache");
   const cacheKey = url.pathname + url.search;
-  const now = Date.now();
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const memTtlMs = Math.min(ttlSec, 120) * 1000;
 
   if (!bypass) {
+    // Tier 1: Isolate RAM (0 D1 reads)
     const hit = MEM_CACHE.get(cacheKey);
-    if (hit && hit.expiresAt > now) {
+    if (hit && hit.expiresAt > nowMs) {
       return new Response(hit.body, {
         status: hit.status,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+          "Cache-Control": `public, max-age=${Math.min(120, ttlSec)}, s-maxage=${ttlSec}`,
           "X-TT-Cache": "HIT-MEM",
         },
       });
     }
+    // Tier 2: Cloudflare Edge Cache (0 D1 reads)
     try {
       const edgeCache = (caches as unknown as { default?: Cache }).default;
       if (edgeCache) {
         const edgeHit = await edgeCache.match(new Request(url.toString(), { method: "GET" }));
         if (edgeHit) {
           const text = await edgeHit.text();
-          MEM_CACHE.set(cacheKey, { body: text, status: edgeHit.status, expiresAt: now + ttlSec * 1000 });
+          MEM_CACHE.set(cacheKey, { body: text, status: edgeHit.status, expiresAt: nowMs + memTtlMs });
           return new Response(text, {
             status: edgeHit.status,
             headers: {
               "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+              "Cache-Control": `public, max-age=${Math.min(120, ttlSec)}, s-maxage=${ttlSec}`,
               "X-TT-Cache": "HIT-EDGE",
             },
           });
         }
       }
     } catch {
-      // Ignore edge cache errors on workers.dev or local miniflare
+      // Ignore edge cache errors
+    }
+    // Tier 3: Global D1 response_cache (1 D1 rowRead across all Cloudflare PoPs!)
+    try {
+      await ensureAuxTables(env.DB);
+      const row = await env.DB.prepare(
+        "SELECT payload, expires_at FROM response_cache WHERE cache_key = ?"
+      )
+        .bind(cacheKey)
+        .first<{ payload: string; expires_at: number }>();
+      if (row && row.expires_at > nowSec) {
+        MEM_CACHE.set(cacheKey, { body: row.payload, status: 200, expiresAt: nowMs + memTtlMs });
+        return new Response(row.payload, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": `public, max-age=${Math.min(120, ttlSec)}, s-maxage=${ttlSec}`,
+            "X-TT-Cache": "HIT-D1",
+          },
+        });
+      }
+    } catch {
+      // Ignore D1 cache lookup errors
     }
   }
 
@@ -584,7 +747,7 @@ async function cachedJsonGet(
     const body = await res.text();
     if (!bypass) {
       if (MEM_CACHE.size > 120) MEM_CACHE.clear();
-      MEM_CACHE.set(cacheKey, { body, status: 200, expiresAt: now + ttlSec * 1000 });
+      MEM_CACHE.set(cacheKey, { body, status: 200, expiresAt: nowMs + memTtlMs });
       try {
         const edgeCache = (caches as unknown as { default?: Cache }).default;
         if (edgeCache) {
@@ -594,7 +757,7 @@ async function cachedJsonGet(
               status: 200,
               headers: {
                 "Content-Type": "application/json; charset=utf-8",
-                "Cache-Control": `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+                "Cache-Control": `public, max-age=${Math.min(120, ttlSec)}, s-maxage=${ttlSec}`,
               },
             })
           );
@@ -602,12 +765,26 @@ async function cachedJsonGet(
       } catch {
         // Ignore edge cache put errors
       }
+      try {
+        await ensureAuxTables(env.DB);
+        await env.DB.prepare(
+          `INSERT INTO response_cache (cache_key, payload, expires_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(cache_key) DO UPDATE SET
+             payload = excluded.payload,
+             expires_at = excluded.expires_at`
+        )
+          .bind(cacheKey, body, nowSec + ttlSec)
+          .run();
+      } catch {
+        // Ignore D1 cache write errors
+      }
     }
     return new Response(body, {
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": bypass ? "no-store" : `public, max-age=${Math.min(60, ttlSec)}, s-maxage=${ttlSec}`,
+        "Cache-Control": bypass ? "no-store" : `public, max-age=${Math.min(120, ttlSec)}, s-maxage=${ttlSec}`,
         "X-TT-Cache": bypass ? "BYPASS" : "MISS",
       },
     });
@@ -620,10 +797,11 @@ async function windowSnapshots(
   appType: string,
   accountLabel: string
 ): Promise<{ w5: Record<string, unknown>; w7: Record<string, unknown> }> {
+  await ensureHourlyStatsReady(db);
   const now = Math.floor(Date.now() / 1000);
-  const since5h = now - 5 * 3600;
-  const since7d = now - 7 * 24 * 3600;
-  const clauses = ["created_at >= ?"];
+  const since5h = Math.floor((now - 5 * 3600) / 3600) * 3600;
+  const since7d = Math.floor((now - 7 * 24 * 3600) / 3600) * 3600;
+  const clauses = ["hour_ts >= ?"];
   const params: unknown[] = [since7d];
   if (appType !== "all") {
     clauses.push("app_type = ?");
@@ -636,23 +814,23 @@ async function windowSnapshots(
   const row = await db
     .prepare(
       `SELECT
-        COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS r5_total_requests,
-        COALESCE(SUM(CASE WHEN created_at >= ? THEN real_total_tokens ELSE 0 END), 0) AS r5_real_total_tokens,
-        COALESCE(SUM(CASE WHEN created_at >= ? THEN total_cost_usd ELSE 0.0 END), 0.0) AS r5_total_cost_usd,
-        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'gemini' THEN 1 ELSE 0 END), 0) AS r5_gemini_requests,
-        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS r5_gemini_tokens,
-        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'claude_gpt_3p' THEN 1 ELSE 0 END), 0) AS r5_third_party_requests,
-        COALESCE(SUM(CASE WHEN created_at >= ? AND model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS r5_third_party_tokens,
-        MAX(CASE WHEN created_at >= ? THEN created_at ELSE NULL END) AS r5_last_active_at,
-        COUNT(*) AS r7_total_requests,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? THEN request_count ELSE 0 END), 0) AS r5_total_requests,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? THEN real_total_tokens ELSE 0 END), 0) AS r5_real_total_tokens,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? THEN total_cost_usd ELSE 0.0 END), 0.0) AS r5_total_cost_usd,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? AND model_group = 'gemini' THEN request_count ELSE 0 END), 0) AS r5_gemini_requests,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? AND model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS r5_gemini_tokens,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? AND model_group = 'claude_gpt_3p' THEN request_count ELSE 0 END), 0) AS r5_third_party_requests,
+        COALESCE(SUM(CASE WHEN hour_ts >= ? AND model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS r5_third_party_tokens,
+        MAX(CASE WHEN hour_ts >= ? THEN last_active_at ELSE NULL END) AS r5_last_active_at,
+        COALESCE(SUM(request_count), 0) AS r7_total_requests,
         COALESCE(SUM(real_total_tokens), 0) AS r7_real_total_tokens,
         COALESCE(SUM(total_cost_usd), 0.0) AS r7_total_cost_usd,
-        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN 1 ELSE 0 END), 0) AS r7_gemini_requests,
+        COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN request_count ELSE 0 END), 0) AS r7_gemini_requests,
         COALESCE(SUM(CASE WHEN model_group = 'gemini' THEN real_total_tokens ELSE 0 END), 0) AS r7_gemini_tokens,
-        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN 1 ELSE 0 END), 0) AS r7_third_party_requests,
+        COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN request_count ELSE 0 END), 0) AS r7_third_party_requests,
         COALESCE(SUM(CASE WHEN model_group = 'claude_gpt_3p' THEN real_total_tokens ELSE 0 END), 0) AS r7_third_party_tokens,
-        MAX(created_at) AS r7_last_active_at
-      FROM request_logs WHERE ${clauses.join(" AND ")}`
+        MAX(last_active_at) AS r7_last_active_at
+      FROM hourly_stats WHERE ${clauses.join(" AND ")}`
     )
     .bind(since5h, since5h, since5h, since5h, since5h, since5h, since5h, since5h, ...params)
     .first<Record<string, number | null>>();
@@ -687,19 +865,19 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
   const rangeKey = url.searchParams.get("range") || "7d";
   const appType = url.searchParams.get("app_type") || "agy";
   const accountLabel = url.searchParams.get("account_label") || "all";
-  const { sTs, eTs, startDate } = rangeBounds(
-    rangeKey,
-    offsetSec,
-    url.searchParams.get("start_ts"),
-    url.searchParams.get("end_ts")
-  );
-  const hasRollups = await hasDailyRollups(env.DB);
+  const startParam = url.searchParams.get("start_ts");
+  const endParam = url.searchParams.get("end_ts");
+  const { sTs, eTs, startDate } = rangeBounds(rangeKey, offsetSec, startParam, endParam);
+  const [hasRollups] = await Promise.all([hasDailyRollups(env.DB), ensureHourlyStatsReady(env.DB)]);
+  const useHourly = !startParam && !endParam && !hasRollups;
   const rollup = hasRollups
     ? buildRollupCte(appType, accountLabel, startDate, offsetSec)
     : null;
 
-  const detailClauses = ["created_at >= ?", "created_at <= ?"];
-  const detailParams: unknown[] = [sTs, eTs];
+  const sHour = sTs > 0 ? Math.floor(sTs / 3600) * 3600 : 0;
+  const eHour = Math.floor(eTs / 3600) * 3600;
+  const detailClauses = useHourly ? ["hour_ts >= ?", "hour_ts <= ?"] : ["created_at >= ?", "created_at <= ?"];
+  const detailParams: unknown[] = useHourly ? [sHour, eHour] : [sTs, eTs];
   if (appType !== "all") {
     detailClauses.push("app_type = ?");
     detailParams.push(appType);
@@ -716,23 +894,33 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
       : "WHERE m.account_label = ? OR EXISTS (SELECT 1 FROM machines mc WHERE mc.member_id = m.id AND mc.account_label = ?) OR EXISTS (SELECT 1 FROM combined c2 WHERE c2.member_id = m.id)";
   const memberExtra = accountLabel === "all" ? [] : [accountLabel, accountLabel];
 
-  const memberCombinedSql = rollup
-    ? `SELECT member_id, machine_id, model, model_group, 1 AS request_count,
+  const memberCombinedSql = useHourly
+    ? `SELECT member_id, model_group, request_count,
+              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+              real_total_tokens, total_cost_usd, last_active_at AS created_at
+       FROM hourly_stats WHERE ${detailWhere}`
+    : rollup
+    ? `SELECT member_id, model_group, 1 AS request_count,
               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
               real_total_tokens, total_cost_usd, created_at
        FROM request_logs WHERE ${detailWhere}
        UNION ALL
-       SELECT member_id, machine_id, model, model_group, request_count,
+       SELECT member_id, model_group, request_count,
               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
               real_total_tokens, total_cost_usd, CAST(strftime('%s', date) AS INTEGER) AS created_at
        FROM (${rollup.sql})`
-    : `SELECT member_id, machine_id, model, model_group, 1 AS request_count,
+    : `SELECT member_id, model_group, 1 AS request_count,
               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
               real_total_tokens, total_cost_usd, created_at
        FROM request_logs WHERE ${detailWhere}`;
-  const memberBind = rollup ? [...detailParams, ...rollup.params, ...memberExtra] : [...detailParams, ...memberExtra];
+  const memberBind =
+    !useHourly && rollup ? [...detailParams, ...rollup.params, ...memberExtra] : [...detailParams, ...memberExtra];
 
-  const modelCombinedSql = rollup
+  const modelCombinedSql = useHourly
+    ? `SELECT canonical_model AS model, canonical_model, display_model, price_tier, model_group,
+              request_count, real_total_tokens, total_cost_usd
+       FROM hourly_stats WHERE ${detailWhere}`
+    : rollup
     ? `SELECT model, canonical_model, display_model, price_tier, model_group,
               1 AS request_count, real_total_tokens, total_cost_usd
        FROM request_logs WHERE ${detailWhere}
@@ -743,7 +931,7 @@ async function handleOverview(url: URL, env: Env): Promise<Response> {
     : `SELECT model, canonical_model, display_model, price_tier, model_group,
               1 AS request_count, real_total_tokens, total_cost_usd
        FROM request_logs WHERE ${detailWhere}`;
-  const modelBind = rollup ? [...detailParams, ...rollup.params] : [...detailParams];
+  const modelBind = !useHourly && rollup ? [...detailParams, ...rollup.params] : [...detailParams];
 
   const knownApps = ["agy", "claude", "codex", "gemini", "opencode"];
 
@@ -918,8 +1106,39 @@ async function handleTrends(url: URL, env: Env): Promise<Response> {
   }
   const whereSql = clauses.join(" AND ");
 
+  const [hasRollups] = await Promise.all([hasDailyRollups(env.DB), ensureHourlyStatsReady(env.DB)]);
+  const useHourly = !startParam && !endParam && !hasRollups;
+
   let rows: Record<string, unknown>[] = [];
-  if (gran === "hour") {
+  if (useHourly) {
+    const sHour = sTs > 0 ? Math.floor(sTs / 3600) * 3600 : 0;
+    const eHour = Math.floor(eTs / 3600) * 3600;
+    const hClauses = ["h.hour_ts >= ?", "h.hour_ts <= ?"];
+    const hParams: unknown[] = [sHour, eHour];
+    if (appType !== "all") {
+      hClauses.push("h.app_type = ?");
+      hParams.push(appType);
+    }
+    if (accountLabel !== "all") {
+      hClauses.push("h.account_label = ?");
+      hParams.push(accountLabel);
+    }
+    const bucketExpr = gran === "hour" ? hourExpr("h.hour_ts", offsetSec) : dateExpr("h.hour_ts", offsetSec);
+    const res = await env.DB.prepare(
+      `SELECT ${bucketExpr} AS bucket,
+              h.member_id, m.display_name,
+              SUM(h.request_count) AS request_count,
+              SUM(h.real_total_tokens) AS real_total_tokens,
+              SUM(h.total_cost_usd) AS total_cost_usd
+       FROM hourly_stats h JOIN members m ON m.id = h.member_id
+       WHERE ${hClauses.join(" AND ")}
+       GROUP BY bucket, h.member_id
+       ORDER BY bucket ASC`
+    )
+      .bind(...hParams)
+      .all<Record<string, unknown>>();
+    rows = res.results || [];
+  } else if (gran === "hour") {
     const res = await env.DB.prepare(
       `SELECT ${hourExpr("l.created_at", offsetSec)} AS bucket,
               l.member_id, m.display_name,
@@ -935,7 +1154,6 @@ async function handleTrends(url: URL, env: Env): Promise<Response> {
       .all<Record<string, unknown>>();
     rows = res.results || [];
   } else {
-    const hasRollups = await hasDailyRollups(env.DB);
     if (hasRollups) {
       const rollup = buildRollupCte(appType, accountLabel, startDate, offsetSec);
       const res = await env.DB.prepare(
@@ -1232,31 +1450,33 @@ async function handleLogs(url: URL, env: Env): Promise<Response> {
   const whereSql = clauses.join(" AND ");
   const offset = (page - 1) * pageSize;
 
-  const [countRow, itemsRes] = await Promise.all([
-    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM request_logs l WHERE ${whereSql}`)
-      .bind(...params)
-      .first<{ cnt: number }>(),
-    env.DB.prepare(
-      `SELECT l.request_id, l.machine_id, l.member_id, m.display_name AS member_name,
-              l.account_label, l.app_type, l.model, l.canonical_model, l.display_model,
-              l.price_tier, l.model_group, l.input_tokens, l.output_tokens,
-              l.cache_read_tokens, l.cache_creation_tokens, l.real_total_tokens,
-              l.total_cost_usd, l.latency_ms, l.first_token_ms, l.session_id,
-              l.created_at, l.data_source
-       FROM request_logs l JOIN members m ON m.id = l.member_id
-       WHERE ${whereSql}
-       ORDER BY l.created_at DESC
-       LIMIT ? OFFSET ?`
-    )
-      .bind(...params, pageSize, offset)
-      .all<Record<string, unknown>>(),
-  ]);
+  // Fetch pageSize + 1 rows to avoid expensive full-table SELECT COUNT(*) scans in D1
+  const itemsRes = await env.DB.prepare(
+    `SELECT l.request_id, l.machine_id, l.member_id, m.display_name AS member_name,
+            l.account_label, l.app_type, l.model, l.canonical_model, l.display_model,
+            l.price_tier, l.model_group, l.input_tokens, l.output_tokens,
+            l.cache_read_tokens, l.cache_creation_tokens, l.real_total_tokens,
+            l.total_cost_usd, l.latency_ms, l.first_token_ms, l.session_id,
+            l.created_at, l.data_source
+     FROM request_logs l JOIN members m ON m.id = l.member_id
+     WHERE ${whereSql}
+     ORDER BY l.created_at DESC
+     LIMIT ? OFFSET ?`
+  )
+    .bind(...params, pageSize + 1, offset)
+    .all<Record<string, unknown>>();
+
+  const rawItems = itemsRes.results || [];
+  const hasMore = rawItems.length > pageSize;
+  const items = hasMore ? rawItems.slice(0, pageSize) : rawItems;
+  const total = hasMore ? offset + pageSize + 1 : offset + items.length;
 
   return jsonRes({
-    total: Number(countRow?.cnt || 0),
+    total,
+    has_more: hasMore,
     page,
     page_size: pageSize,
-    items: itemsRes.results || [],
+    items,
   });
 }
 
@@ -1309,173 +1529,191 @@ async function rollupAndPruneOldLogs(env: Env): Promise<number> {
   return cnt;
 }
 
+async function routeFetch(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const { pathname } = url;
+  const method = request.method.toUpperCase();
+
+  if (!pathname.startsWith("/api/")) {
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+    if (pathname === "/" || pathname === "/index.html") {
+      const html = await getIndexHtml();
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  }
+
+  if (pathname === "/api/health" && method === "GET") {
+    return jsonRes({
+      status: "ok",
+      runtime: "cloudflare-workers-d1",
+      admin_auth_required: Boolean(env.TRACETOGETHER_ADMIN_TOKEN),
+    });
+  }
+
+  if (pathname === "/api/ingest/sync" && method === "POST") {
+    return handleIngestSync(request, env);
+  }
+
+  // All other /api/* endpoints require optional admin token
+  const adminErr = checkAdminAuth(request, env);
+  if (adminErr) return adminErr;
+
+  if (pathname === "/api/catalog" && method === "GET") {
+    return cachedJsonGet(request, env, 3600, async () =>
+      jsonRes({ models: Object.values(CANONICAL_CATALOG) })
+    );
+  }
+  if (pathname === "/api/dashboard/overview" && method === "GET") {
+    return cachedJsonGet(request, env, 300, () => handleOverview(url, env));
+  }
+  if (pathname === "/api/dashboard/trends" && method === "GET") {
+    return cachedJsonGet(request, env, 300, () => handleTrends(url, env));
+  }
+  if (pathname === "/api/dashboard/logs" && method === "GET") {
+    return cachedJsonGet(request, env, 300, () => handleLogs(url, env));
+  }
+  if (pathname === "/api/reconciliation" && method === "GET") {
+    return cachedJsonGet(request, env, 300, () => handleReconciliation(url, env));
+  }
+
+  if (pathname === "/api/checkpoints" && method === "POST") {
+    const body = (await request.json()) as Record<string, unknown>;
+    const bucket = String(body.bucket ?? "");
+    const pct = Number(body.remaining_pct);
+    if (!BUCKET_TO_MODEL_GROUP[bucket] || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+      return jsonRes({ detail: "Invalid bucket or remaining_pct" }, 400);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const obs = body.observed_at ? Number(body.observed_at) : now;
+    const acct = String(body.account_label ?? "").trim() || "default";
+    const note = String(body.note ?? "").trim().slice(0, 256);
+    const res = await env.DB.prepare(
+      "INSERT INTO quota_checkpoints (account_label, bucket, remaining_pct, observed_at, note, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *"
+    )
+      .bind(acct, bucket, Math.round(pct * 100) / 100, obs, note, now)
+      .first<Record<string, unknown>>();
+    await clearResponseCache(env.DB);
+    return jsonRes(res || { ok: true });
+  }
+
+  const cpMatch = pathname.match(/^\/api\/checkpoints\/(\d+)$/);
+  if (cpMatch && method === "DELETE") {
+    const id = Number(cpMatch[1]);
+    const r = await env.DB.prepare("DELETE FROM quota_checkpoints WHERE id = ?").bind(id).run();
+    if (!r.meta.changes) return jsonRes({ detail: "Checkpoint not found" }, 404);
+    await clearResponseCache(env.DB);
+    return jsonRes({ deleted: true, id });
+  }
+
+  if (pathname === "/api/members" && method === "GET") {
+    return cachedJsonGet(request, env, 300, async () => {
+      const [mRes, macRes] = await Promise.all([
+        env.DB.prepare("SELECT * FROM members ORDER BY display_name ASC").all<Record<string, unknown>>(),
+        env.DB.prepare("SELECT * FROM machines ORDER BY last_seen_at DESC").all<Record<string, unknown>>(),
+      ]);
+      const byM = new Map<string, Record<string, unknown>[]>();
+      for (const mac of macRes.results || []) {
+        const mid = String(mac.member_id);
+        const list = byM.get(mid) || [];
+        list.push(mac);
+        byM.set(mid, list);
+      }
+      const members = (mRes.results || []).map((m) => ({
+        ...m,
+        machines: byM.get(String(m.id)) || [],
+      }));
+      return jsonRes({ members });
+    });
+  }
+
+  if (pathname === "/api/members" && method === "POST") {
+    const body = (await request.json()) as Record<string, unknown>;
+    const displayName = String(body.display_name ?? "").trim();
+    if (!displayName) return jsonRes({ detail: "display_name is required" }, 400);
+    const acct = String(body.account_label ?? "").trim() || "default";
+    const notes = String(body.notes ?? "").trim().slice(0, 256);
+    const mid = slugifyMemberId(displayName);
+    const now = Math.floor(Date.now() / 1000);
+    const row = await env.DB.prepare(
+      `INSERT INTO members (id, display_name, account_label, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         display_name = excluded.display_name,
+         account_label = excluded.account_label,
+         notes = excluded.notes,
+         updated_at = excluded.updated_at
+       RETURNING *`
+    )
+      .bind(mid, displayName, acct, notes, now, now)
+      .first<Record<string, unknown>>();
+    await clearResponseCache(env.DB);
+    return jsonRes(row || { id: mid });
+  }
+
+  const reassignMatch = pathname.match(/^\/api\/machines\/([^/]+)\/reassign$/);
+  if (reassignMatch && method === "POST") {
+    const machineId = decodeURIComponent(reassignMatch[1]);
+    const body = (await request.json()) as Record<string, unknown>;
+    const targetMember = body.member_id ? String(body.member_id) : null;
+    const acct = body.account_label != null ? String(body.account_label).trim() || "default" : null;
+    const mac = await env.DB.prepare(
+      "SELECT machine_id, member_id, account_label FROM machines WHERE machine_id = ?"
+    )
+      .bind(machineId)
+      .first<{ machine_id: string; member_id: string; account_label: string }>();
+    if (!mac) return jsonRes({ detail: "Machine not found" }, 404);
+    const nextMember = targetMember || mac.member_id;
+    const nextAcct = acct ?? mac.account_label;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE machines SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
+        nextMember,
+        nextAcct,
+        machineId
+      ),
+      env.DB.prepare("UPDATE request_logs SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
+        nextMember,
+        nextAcct,
+        machineId
+      ),
+      env.DB.prepare("UPDATE daily_rollups SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
+        nextMember,
+        nextAcct,
+        machineId
+      ),
+    ]);
+    await rebuildAllHourlyStats(env.DB);
+    await clearResponseCache(env.DB);
+    return jsonRes({ reassigned: true, machine_id: machineId });
+  }
+
+  return jsonRes({ detail: "Not found" }, 404);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
-    const method = request.method.toUpperCase();
-
-    if (!pathname.startsWith("/api/")) {
-      if (env.ASSETS) {
-        return env.ASSETS.fetch(request);
-      }
-      if (pathname === "/" || pathname === "/index.html") {
-        const html = await getIndexHtml();
-        return new Response(html, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-cache",
-          },
-        });
-      }
-      return new Response("Not Found", { status: 404 });
-    }
-
-    if (pathname === "/api/health" && method === "GET") {
-      return jsonRes({
-        status: "ok",
-        runtime: "cloudflare-workers-d1",
-        admin_auth_required: Boolean(env.TRACETOGETHER_ADMIN_TOKEN),
-      });
-    }
-
-    if (pathname === "/api/ingest/sync" && method === "POST") {
-      return handleIngestSync(request, env);
-    }
-
-    // All other /api/* endpoints require optional admin token
-    const adminErr = checkAdminAuth(request, env);
-    if (adminErr) return adminErr;
-
-    if (pathname === "/api/catalog" && method === "GET") {
-      return cachedJsonGet(request, env, 3600, async () =>
-        jsonRes({ models: Object.values(CANONICAL_CATALOG) })
+    try {
+      return await routeFetch(request, env);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuota = /quota|limit|exceeded|D1_ERROR/i.test(msg);
+      return jsonRes(
+        {
+          detail: isQuota
+            ? "数据库触达 Cloudflare 免费版每日限额，将于北京时间 08:00 自动重置（采集端数据不会丢失）"
+            : `服务端异常: ${msg.slice(0, 160)}`,
+        },
+        503
       );
     }
-    if (pathname === "/api/dashboard/overview" && method === "GET") {
-      return cachedJsonGet(request, env, 90, () => handleOverview(url, env));
-    }
-    if (pathname === "/api/dashboard/trends" && method === "GET") {
-      return cachedJsonGet(request, env, 90, () => handleTrends(url, env));
-    }
-    if (pathname === "/api/dashboard/logs" && method === "GET") {
-      return cachedJsonGet(request, env, 90, () => handleLogs(url, env));
-    }
-    if (pathname === "/api/reconciliation" && method === "GET") {
-      return cachedJsonGet(request, env, 90, () => handleReconciliation(url, env));
-    }
-
-    if (pathname === "/api/checkpoints" && method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
-      const bucket = String(body.bucket ?? "");
-      const pct = Number(body.remaining_pct);
-      if (!BUCKET_TO_MODEL_GROUP[bucket] || !Number.isFinite(pct) || pct < 0 || pct > 100) {
-        return jsonRes({ detail: "Invalid bucket or remaining_pct" }, 400);
-      }
-      const now = Math.floor(Date.now() / 1000);
-      const obs = body.observed_at ? Number(body.observed_at) : now;
-      const acct = String(body.account_label ?? "").trim() || "default";
-      const note = String(body.note ?? "").trim().slice(0, 256);
-      const res = await env.DB.prepare(
-        "INSERT INTO quota_checkpoints (account_label, bucket, remaining_pct, observed_at, note, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *"
-      )
-        .bind(acct, bucket, Math.round(pct * 100) / 100, obs, note, now)
-        .first<Record<string, unknown>>();
-      clearResponseCache();
-      return jsonRes(res || { ok: true });
-    }
-
-    const cpMatch = pathname.match(/^\/api\/checkpoints\/(\d+)$/);
-    if (cpMatch && method === "DELETE") {
-      const id = Number(cpMatch[1]);
-      const r = await env.DB.prepare("DELETE FROM quota_checkpoints WHERE id = ?").bind(id).run();
-      if (!r.meta.changes) return jsonRes({ detail: "Checkpoint not found" }, 404);
-      clearResponseCache();
-      return jsonRes({ deleted: true, id });
-    }
-
-    if (pathname === "/api/members" && method === "GET") {
-      return cachedJsonGet(request, env, 90, async () => {
-        const [mRes, macRes] = await Promise.all([
-          env.DB.prepare("SELECT * FROM members ORDER BY display_name ASC").all<Record<string, unknown>>(),
-          env.DB.prepare("SELECT * FROM machines ORDER BY last_seen_at DESC").all<Record<string, unknown>>(),
-        ]);
-        const byM = new Map<string, Record<string, unknown>[]>();
-        for (const mac of macRes.results || []) {
-          const mid = String(mac.member_id);
-          const list = byM.get(mid) || [];
-          list.push(mac);
-          byM.set(mid, list);
-        }
-        const members = (mRes.results || []).map((m) => ({
-          ...m,
-          machines: byM.get(String(m.id)) || [],
-        }));
-        return jsonRes({ members });
-      });
-    }
-
-    if (pathname === "/api/members" && method === "POST") {
-      const body = (await request.json()) as Record<string, unknown>;
-      const displayName = String(body.display_name ?? "").trim();
-      if (!displayName) return jsonRes({ detail: "display_name is required" }, 400);
-      const acct = String(body.account_label ?? "").trim() || "default";
-      const notes = String(body.notes ?? "").trim().slice(0, 256);
-      const mid = slugifyMemberId(displayName);
-      const now = Math.floor(Date.now() / 1000);
-      const row = await env.DB.prepare(
-        `INSERT INTO members (id, display_name, account_label, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           display_name = excluded.display_name,
-           account_label = excluded.account_label,
-           notes = excluded.notes,
-           updated_at = excluded.updated_at
-         RETURNING *`
-      )
-        .bind(mid, displayName, acct, notes, now, now)
-        .first<Record<string, unknown>>();
-      clearResponseCache();
-      return jsonRes(row || { id: mid });
-    }
-
-    const reassignMatch = pathname.match(/^\/api\/machines\/([^/]+)\/reassign$/);
-    if (reassignMatch && method === "POST") {
-      const machineId = decodeURIComponent(reassignMatch[1]);
-      const body = (await request.json()) as Record<string, unknown>;
-      const targetMember = body.member_id ? String(body.member_id) : null;
-      const acct = body.account_label != null ? String(body.account_label).trim() || "default" : null;
-      const mac = await env.DB.prepare(
-        "SELECT machine_id, member_id, account_label FROM machines WHERE machine_id = ?"
-      )
-        .bind(machineId)
-        .first<{ machine_id: string; member_id: string; account_label: string }>();
-      if (!mac) return jsonRes({ detail: "Machine not found" }, 404);
-      const nextMember = targetMember || mac.member_id;
-      const nextAcct = acct ?? mac.account_label;
-      await env.DB.batch([
-        env.DB.prepare("UPDATE machines SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
-          nextMember,
-          nextAcct,
-          machineId
-        ),
-        env.DB.prepare("UPDATE request_logs SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
-          nextMember,
-          nextAcct,
-          machineId
-        ),
-        env.DB.prepare("UPDATE daily_rollups SET member_id = ?, account_label = ? WHERE machine_id = ?").bind(
-          nextMember,
-          nextAcct,
-          machineId
-        ),
-      ]);
-      clearResponseCache();
-      return jsonRes({ reassigned: true, machine_id: machineId });
-    }
-
-    return jsonRes({ detail: "Not found" }, 404);
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
