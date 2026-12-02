@@ -733,8 +733,10 @@
       return q;
     }
 
+    const UI_VERSION = "2026-12-02.1";
+
     async function api(path, opts = {}) {
-      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      const headers = Object.assign({ "Content-Type": "application/json", "X-TT-UI": "2" }, opts.headers || {});
       if (state.adminToken) headers["X-Admin-Token"] = state.adminToken;
       const res = await fetch(path, { ...opts, headers });
       if (res.status === 401) {
@@ -768,11 +770,19 @@
         const q = qp.toString();
         const nc = force ? "&nocache=1" : "";
         const [health, overview, trends, recon] = await Promise.all([
-          fetch("/api/health").then(r => r.json()),
+          fetch("/api/health", { cache: "no-store" }).then(r => r.json()),
           api(`/api/dashboard/overview?${q}`),
           api(`/api/dashboard/trends?${q}`),
           api(`/api/reconciliation?account_label=${encodeURIComponent(state.accountLabel)}${nc}`),
         ]);
+        if (health.ui_version && health.ui_version !== UI_VERSION) {
+          const k = "tt_reloaded_" + health.ui_version;
+          if (!sessionStorage.getItem(k)) {
+            sessionStorage.setItem(k, "1");
+            location.reload();
+            return;
+          }
+        }
         if (health.admin_auth_required) $("btnAuth").style.display = "inline-flex";
         state.lastOverview = overview;
         state.lastTrends = trends;

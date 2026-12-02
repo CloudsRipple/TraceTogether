@@ -455,7 +455,7 @@ async function handleIngestSync(req: Request, env: Env): Promise<Response> {
 
   // Incrementally keep hourly_stats in sync for touched hour buckets
   if (touchedHours.size > 0) {
-    await ensureAuxTables(env.DB);
+    await ensureHourlyStatsReady(env.DB);
     await refreshHourlyBuckets(env.DB, Array.from(touchedHours));
   }
 
@@ -1529,6 +1529,8 @@ async function rollupAndPruneOldLogs(env: Env): Promise<number> {
   return cnt;
 }
 
+const UI_VERSION = "2026-12-02.1";
+
 async function routeFetch(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const { pathname } = url;
@@ -1544,7 +1546,7 @@ async function routeFetch(request: Request, env: Env): Promise<Response> {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-cache",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
         },
       });
     }
@@ -1556,11 +1558,25 @@ async function routeFetch(request: Request, env: Env): Promise<Response> {
       status: "ok",
       runtime: "cloudflare-workers-d1",
       admin_auth_required: Boolean(env.TRACETOGETHER_ADMIN_TOKEN),
+      ui_version: UI_VERSION,
     });
   }
 
   if (pathname === "/api/ingest/sync" && method === "POST") {
     return handleIngestSync(request, env);
+  }
+
+  // Reject stale unrefreshed browser tabs (polling old 60s frontend) before touching D1
+  if (
+    method === "GET" &&
+    (pathname.startsWith("/api/dashboard/") || pathname === "/api/reconciliation") &&
+    request.headers.get("Referer") &&
+    request.headers.get("X-TT-UI") !== "2"
+  ) {
+    return jsonRes(
+      { detail: "面板已升级为低耗电新版本，请按 Cmd+R / F5 刷新页面自动获取最新版" },
+      426
+    );
   }
 
   // All other /api/* endpoints require optional admin token
